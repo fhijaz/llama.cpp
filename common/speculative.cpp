@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -1967,6 +1968,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // [track1 stage 1.3] deferred catch-up queues for --mtp-prefill-tail
+    // (used only when tail_deferred()). process() appends each target token
+    // with the h row it pairs with; begin() and draft() flush the queues into
+    // ctx_dft in position order. Prompt-phase tokens live in mtp_q_seg, a
+    // ring that keeps only the last mtp_prefill_tail entries (the front is
+    // never prefilled); generation-phase tokens and displaced segments
+    // live in mtp_q_pre and are never dropped.
+    struct mtp_queued_token {
+        llama_token id  = LLAMA_TOKEN_NULL;
+        llama_pos   pos = 0;
+        std::vector<float> h; // paired target h row [n_embd]
+    };
+    std::vector<std::deque<mtp_queued_token>> mtp_q_pre;      // [n_seq] must-flush entries
+    std::vector<std::deque<mtp_queued_token>> mtp_q_seg;      // [n_seq] current prompt segment (ring)
+    std::vector<llama_pos>                    mtp_q_next_pos; // [n_seq] pos the next appended token must have (-1 = unknown)
+    std::vector<char>                         mtp_q_in_gen;   // [n_seq] between begin() and the next segment break
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2034,6 +2052,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = this->params.n_max;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        mtp_q_pre.resize(n_seq);
+        mtp_q_seg.resize(n_seq);
+        mtp_q_next_pos.assign(n_seq, -1);
+        mtp_q_in_gen.assign(n_seq, 0);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -2079,6 +2101,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         common_sampler_reset(smpls[seq_id].get());
 
         const int32_t N = (int32_t) prompt.size();
+
+        if (tail_deferred()) {
+            // flush the deferred prompt tail into ctx_dft; positions below
+            // the tail were skipped in process() and are never prefilled
+            mtp_flush_queue(seq_id);
+            if (N > 0) {
+                mtp_q_in_gen[seq_id] = 1;
+            }
+        }
+
         if (N <= 0) {
             return;
         }
@@ -2086,13 +2118,148 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
-        if (pos_max < N - 1 && !is_mem_shared) {
+        if (pos_max < N - 1 && !is_mem_shared && params.mtp_prefill_tail < 0) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
                     "Drafts may degrade.\n",
                     (int) pos_max, N - 1);
         }
+    }
+
+    // [track1 stage 1.3] deferred catch-up, active only when
+    // params.mtp_prefill_tail >= 0 (see mtp_q_* members below)
+    bool tail_deferred() const {
+        return params.mtp_prefill_tail >= 0 && !is_mem_shared && !chain_heads && n_mtp_layers == 1;
+    }
+
+    // decode everything queued for one sequence into ctx_dft, in position
+    // order (must-flush entries first, then the kept prompt-segment tail)
+    void mtp_flush_queue(llama_seq_id seq_id) {
+        if (mtp_q_pre[seq_id].empty() && mtp_q_seg[seq_id].empty()) {
+            return;
+        }
+
+        auto * ctx_dft = params.ctx_dft;
+
+        // move the entries out first: their h rows must outlive the
+        // llama_process calls below (set_embd_state references them)
+        std::vector<mtp_queued_token> entries;
+        entries.reserve(mtp_q_pre[seq_id].size() + mtp_q_seg[seq_id].size());
+        for (auto & e : mtp_q_pre[seq_id]) {
+            entries.push_back(std::move(e));
+        }
+        for (auto & e : mtp_q_seg[seq_id]) {
+            entries.push_back(std::move(e));
+        }
+        mtp_q_pre[seq_id].clear();
+        mtp_q_seg[seq_id].clear();
+
+        batch.clear();
+
+        size_t i = 0;
+        while (i < entries.size()) {
+            const size_t j = std::min(i + 512, entries.size());
+            for (; i < j; ++i) {
+                const int32_t idx = batch.add(entries[i].id, entries[i].pos, seq_id, false);
+                batch.set_embd_state(idx, { entries[i].h.data(), 1, (size_t) n_embd });
+            }
+
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 0) {
+                SPC_ERR("mtp prefill tail: llama_process(ctx_dft) flush failed rc=%d (seq %d)\n", (int) rc, (int) seq_id);
+            }
+            batch.clear();
+        }
+    }
+
+    // deferred replacement for the catch-up half of process(): queue the
+    // batch's tokens with their paired h rows instead of decoding them into
+    // ctx_dft now, and do the same verify/pending bookkeeping as stock
+    bool process_deferred(const common_batch & batch_in, llama_context * ctx_tgt, size_t row_bytes) {
+        const int32_t n_tokens = batch_in.size();
+
+        // one bulk copy of this batch's target h rows (batch-index order);
+        // with device rows this is the only host copy, with host rows the
+        // pointer is used directly, as in the stock path
+        std::vector<float> h_all;
+        const float * h_tgt = nullptr;
+        if (dev_rows) {
+            h_all.resize((size_t) n_tokens * n_embd);
+            llama_get_embeddings_nextn_rows(ctx_tgt, 0, n_tokens, h_all.data());
+            h_tgt = h_all.data();
+        } else {
+            h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] < 0) {
+                continue;
+            }
+
+            const int32_t beg = i_batch_beg[seq_id];
+            const int32_t end = i_batch_end[seq_id];
+
+            const llama_pos seg_beg_pos = batch_in.tokens[beg].pos[0];
+
+            // segment break: this batch does not continue the queued positions
+            if (mtp_q_next_pos[seq_id] >= 0 && seg_beg_pos != mtp_q_next_pos[seq_id]) {
+                const llama_pos seg_front = mtp_q_seg[seq_id].empty() ? mtp_q_next_pos[seq_id]
+                                                                     : mtp_q_seg[seq_id].front().pos;
+                if (seg_beg_pos <= seg_front) {
+                    // restart at or before the queued segment (aborted or
+                    // re-processed prompt): the queued segment is stale, drop
+                    // it and clear the draft KV at and after the restart
+                    mtp_q_seg[seq_id].clear();
+                    llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, seg_beg_pos, -1);
+                } else {
+                    // a gap (e.g. a restored prefix): the segment belongs to
+                    // this sequence's content, keep it for the next flush
+                    for (auto & e : mtp_q_seg[seq_id]) {
+                        mtp_q_pre[seq_id].push_back(std::move(e));
+                    }
+                    mtp_q_seg[seq_id].clear();
+                }
+                mtp_q_in_gen[seq_id] = 0;
+            }
+
+            for (int k = beg; k <= end; ++k) {
+                const auto & t = batch_in.tokens[k];
+
+                mtp_queued_token e;
+                e.id  = t.id;
+                e.pos = t.pos[0];
+
+                const float * h_row = k == beg ? pending_h[seq_id].data()
+                                               : h_tgt + (size_t) (k - 1) * n_embd;
+                e.h.assign(h_row, h_row + n_embd);
+
+                if (mtp_q_in_gen[seq_id]) {
+                    // generation-phase tokens are never dropped
+                    mtp_q_pre[seq_id].push_back(std::move(e));
+                } else {
+                    auto & seg = mtp_q_seg[seq_id];
+                    seg.push_back(std::move(e));
+                    while ((int32_t) seg.size() > params.mtp_prefill_tail) {
+                        seg.pop_front(); // skipped: never prefilled into ctx_dft
+                    }
+                }
+            }
+            mtp_q_next_pos[seq_id] = batch_in.tokens[end].pos[0] + 1;
+
+            // bookkeeping, identical to the stock path in process()
+            const int32_t n_rows = end - beg + 1;
+            verify_h_rows[seq_id] = n_rows;
+            if (dev_rows) {
+                verify_row0[seq_id] = beg;
+            } else {
+                verify_h[seq_id].resize((size_t) n_rows * n_embd);
+                std::memcpy(verify_h[seq_id].data(), h_tgt + (size_t) beg * n_embd, (size_t) n_rows * row_bytes);
+            }
+            std::memcpy(pending_h[seq_id].data(), h_tgt + (size_t) end * n_embd, row_bytes);
+        }
+
+        return true;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -2125,6 +2292,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
+        if (tail_deferred()) {
+            bool has_embd = false;
+            for (const auto & t : batch_in.tokens) {
+                if (t.id == LLAMA_TOKEN_NULL) {
+                    has_embd = true;
+                    break;
+                }
+            }
+            if (!has_embd) {
+                return process_deferred(batch_in, ctx_tgt, row_bytes);
+            }
+            // embedding batches (multimodal) keep the stock path; flush the
+            // queues first so the catch-up order is preserved
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                mtp_flush_queue(seq_id);
+            }
+        }
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
@@ -2244,6 +2429,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (tail_deferred()) {
+            // catch up the deferred tokens of the last verification batch
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                mtp_flush_queue(seq_id);
+            }
+        }
 
         batch.clear();
 
@@ -2444,6 +2636,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (tail_deferred()) {
+            // a restored state knows nothing of queued tokens: drop them
+            // (processing resumes from the restored position and re-queues
+            // what it needs; drafting is verified, so output is unaffected)
+            mtp_q_pre[seq_id].clear();
+            mtp_q_seg[seq_id].clear();
+            mtp_q_next_pos[seq_id] = -1;
+            mtp_q_in_gen[seq_id] = 0;
         }
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);

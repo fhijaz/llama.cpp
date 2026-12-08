@@ -349,6 +349,8 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    int32_t mtp_prefill_tail = -1; // [track1] MTP only: prefill only the last N prompt tokens into the draft context (-1 = all prompt tokens, stock behavior; 0 = none, rely on the final hidden state)
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
