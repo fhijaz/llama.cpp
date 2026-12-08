@@ -4302,6 +4302,15 @@ private:
 
                         slot.prompt.tokens.keep_first(n_past);
 
+                        // [track1 commit 4] report the turn's new-prompt extent
+                        // so draft-mtp can skip front-of-prompt work when
+                        // --mtp-prefill-tail is set; text tasks that can
+                        // speculate only (media chunks keep the stock path)
+                        if (spec && slot.can_speculate() && slot.task->tokens.find_next_media_chunk(0).first == nullptr) {
+                            common_speculative_prompt_hint(spec.get(), slot.id,
+                                    slot.prompt.tokens.pos_next(), slot.task->n_tokens() - n_past);
+                        }
+
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
@@ -4663,6 +4672,13 @@ private:
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
+        }
+
+        // [track1 commit 4] pre-decode hook: let the speculative impl adjust
+        // target-side state for this batch (draft-mtp uses it to skip
+        // h_nextn extraction on pure-front prompt batches)
+        if (spec) {
+            common_speculative_prepare(spec.get(), batch.view);
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
