@@ -89,6 +89,18 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// [track1 commit 4] optional pre-decode hook: the server calls this right
+// before the target decode of a batch, so an implementation can adjust
+// target-side state for the batch (draft-mtp uses it to skip h_nextn
+// extraction on pure-front prompt batches)
+void common_speculative_prepare(common_speculative * spec, const common_batch & batch);
+
+// [track1 commit 4] optional per-turn prompt hint: the server reports how
+// many NEW prompt tokens a sequence will process this turn and the absolute
+// position of the first one, so an implementation can skip front-of-prompt
+// work safely (see draft-mtp's --mtp-prefill-tail handling)
+void common_speculative_prompt_hint(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_base, int32_t n_prompt_new);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

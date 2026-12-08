@@ -216,6 +216,10 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // [track1 commit 4] optional hooks, see common_speculative_prepare/prompt_hint
+    virtual void prepare(const common_batch & /*batch*/) {}
+    virtual void prompt_hint(llama_seq_id /*seq_id*/, llama_pos /*pos_base*/, int32_t /*n_prompt_new*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1985,6 +1989,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<llama_pos>                    mtp_q_next_pos; // [n_seq] pos the next appended token must have (-1 = unknown)
     std::vector<char>                         mtp_q_in_gen;   // [n_seq] between begin() and the next segment break
 
+    // [track1 commit 4] server-guided prefill skip state (only used when
+    // tail_deferred()). The server reports each turn's new-prompt extent via
+    // prompt_hint(); process() then classifies every prompt batch against
+    // the plan: pure-front batches skip the draft catch-up entirely (and
+    // prepare() turns target h_nextn extraction off for them), the boundary
+    // batch re-seeds the draft from a device-row sub-slice, and interior
+    // tail batches run the stock device-row path. Without a hint (e.g. CLI
+    // tools), the prompt phase keeps the stage 1.3 deferred queue, and the
+    // generation phase always runs the stock path.
+    struct mtp_turn_plan {
+        bool      active   = false; // a hint was received for the current turn
+        bool      bypass   = false; // n_new <= tail: whole turn on the stock path
+        llama_pos pos_base = 0;     // absolute position of turn-relative index 0
+        int32_t   n_new    = 0;     // L: new prompt tokens this turn
+    };
+    std::vector<mtp_turn_plan> mtp_plan;    // [n_seq]
+    std::vector<char>          mtp_skipped; // [n_seq] front tokens were skipped this turn; ctx_dft KV is cleared at the boundary
+    bool mtp_nextn_off = false;             // this impl currently holds ctx_tgt h_nextn extraction off (see prepare())
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2056,6 +2079,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         mtp_q_seg.resize(n_seq);
         mtp_q_next_pos.assign(n_seq, -1);
         mtp_q_in_gen.assign(n_seq, 0);
+        mtp_plan.resize(n_seq);
+        mtp_skipped.assign(n_seq, 0);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -2079,6 +2104,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        if (mtp_nextn_off) {
+            // never leave the target context with h_nextn extraction off
+            llama_set_embeddings_nextn(params.ctx_tgt, true, /*masked*/ is_mem_shared);
+            if (dev_rows) {
+                llama_set_embeddings_nextn_dev(params.ctx_tgt, true);
+            }
+            mtp_nextn_off = false;
+        }
+
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2131,6 +2165,128 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // params.mtp_prefill_tail >= 0 (see mtp_q_* members below)
     bool tail_deferred() const {
         return params.mtp_prefill_tail >= 0 && !is_mem_shared && !chain_heads && n_mtp_layers == 1;
+    }
+
+    // [track1 commit 4] the server reports a new turn for seq_id: pos_base is
+    // the absolute position of the first new prompt token and n_prompt_new
+    // the number of new prompt tokens (L). A fresh hint supersedes any state
+    // left over from an aborted turn.
+    void prompt_hint(llama_seq_id seq_id, llama_pos pos_base, int32_t n_prompt_new) override {
+        if (!tail_deferred() || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        auto & plan = mtp_plan[seq_id];
+        plan.active   = n_prompt_new > 0;
+        plan.bypass   = n_prompt_new <= params.mtp_prefill_tail;
+        plan.pos_base = pos_base;
+        plan.n_new    = n_prompt_new;
+
+        mtp_skipped[seq_id]    = 0;
+        mtp_q_in_gen[seq_id]   = 0;
+        mtp_q_pre[seq_id].clear();
+        mtp_q_seg[seq_id].clear();
+        mtp_q_next_pos[seq_id] = -1;
+    }
+
+    // [track1 commit 4] classify one seq's tokens in a batch against its
+    // turn plan. Returns 0 = not classifiable (no plan, bypass, generation
+    // phase, or positions outside the plan), 1 = pure front, 2 = boundary,
+    // 3 = interior tail. u_start/u_end receive the turn-relative indices of
+    // the seq's first/last token in the batch. i_batch_beg/end must be
+    // filled for batch_in first.
+    int mtp_classify(llama_seq_id seq_id, const common_batch & batch_in, int32_t & u_start, int32_t & u_end) const {
+        const auto & plan = mtp_plan[seq_id];
+        if (!plan.active || plan.bypass || mtp_q_in_gen[seq_id]) {
+            return 0;
+        }
+
+        const int32_t beg = i_batch_beg[seq_id];
+        const int32_t end = i_batch_end[seq_id];
+        if (beg < 0) {
+            return 0;
+        }
+
+        const llama_pos p_beg = batch_in.tokens[beg].pos[0];
+        const llama_pos p_end = batch_in.tokens[end].pos[0];
+
+        // positions must be contiguous and inside the planned range
+        if (p_end - p_beg != end - beg) {
+            return 0;
+        }
+
+        u_start = p_beg - plan.pos_base;
+        u_end   = p_end - plan.pos_base;
+        if (u_start < 0 || u_end >= plan.n_new) {
+            return 0;
+        }
+
+        const int32_t N = params.mtp_prefill_tail;
+        const int32_t rem_after = (plan.n_new - 1) - u_end;
+
+        if (rem_after > N) {
+            return 1;
+        }
+        if (u_start <= plan.n_new - N - 1) {
+            return 2;
+        }
+        return 3;
+    }
+
+    // [track1 commit 4] pre-decode hook (called by the server only): turn
+    // target h_nextn extraction off iff every seq in the batch is a
+    // pure-front prompt seq, so the target skips the last-layer full-width
+    // tail and the h row materialization for tokens whose rows are never
+    // read. Any other batch restores extraction, including the device-row
+    // buffer, which llama_set_embeddings_nextn(false) releases as a side
+    // effect and llama_set_embeddings_nextn(true) alone does not bring back.
+    void prepare(const common_batch & batch_in) override {
+        if (!tail_deferred() || batch_in.size() <= 0) {
+            return;
+        }
+
+        bool front_only = false;
+
+        if (batch_in.has_token()) {
+            // classify against the same per-seq ranges process() will see
+            std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
+            std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
+            for (int k = 0; k < batch_in.size(); ++k) {
+                const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
+                if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+                    continue;
+                }
+                i_batch_end[seq_id] = k;
+                if (i_batch_beg[seq_id] < 0) {
+                    i_batch_beg[seq_id] = k;
+                }
+            }
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                int32_t u_start = 0, u_end = 0;
+                front_only = mtp_classify(seq_id, batch_in, u_start, u_end) == 1;
+                if (!front_only) {
+                    break;
+                }
+            }
+        }
+
+        auto * ctx_tgt = params.ctx_tgt;
+        if (front_only) {
+            if (!mtp_nextn_off) {
+                llama_set_embeddings_nextn(ctx_tgt, false, /*masked*/ false);
+                mtp_nextn_off = true;
+            }
+        } else if (mtp_nextn_off) {
+            llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
+            if (dev_rows) {
+                llama_set_embeddings_nextn_dev(ctx_tgt, true);
+            }
+            mtp_nextn_off = false;
+        }
     }
 
     // decode everything queued for one sequence into ctx_dft, in position
@@ -2262,6 +2418,144 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // [track1 commit 4] server-guided prompt processing for hinted turns.
+    // Per seq, the batch is classified against the turn plan (see
+    // mtp_classify): pure-front seqs skip the catch-up entirely (their h
+    // rows were never extracted; prepare() turned extraction off), boundary
+    // seqs seed the draft from a device-row sub-slice whose first token
+    // pairs with device row k0 - 1 (the h of token L-N-1, no host copy),
+    // and interior, generation, and bypass seqs take their full range,
+    // exactly like the stock path. Bookkeeping matches the stock path for
+    // every non-front seq. Only called when tail_deferred().
+    bool process_guided(const common_batch & batch_in, llama_context * ctx_tgt, size_t row_bytes) {
+        auto * ctx_dft = params.ctx_dft;
+        auto * mem_dft = llama_get_memory(ctx_dft);
+
+        const int32_t N = params.mtp_prefill_tail;
+
+        // per-seq token range [k_beg, k_end] to feed into ctx_dft;
+        // k_beg < 0 means: feed nothing (pure front or exact boundary)
+        std::vector<int32_t> k_beg(n_seq, -1);
+        std::vector<int32_t> k_end(n_seq, -1);
+        std::vector<char>    is_front(n_seq, 0);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const int32_t beg = i_batch_beg[seq_id];
+            const int32_t end = i_batch_end[seq_id];
+            if (beg < 0) {
+                continue;
+            }
+
+            int32_t u_start = 0, u_end = 0;
+            const int cls = mtp_classify(seq_id, batch_in, u_start, u_end);
+
+            if (cls == 1) {
+                // pure front: no catch-up, no bookkeeping; pending_h and
+                // the draft KV stay untouched until the boundary batch
+                is_front[seq_id]    = 1;
+                mtp_skipped[seq_id] = 1;
+                continue;
+            }
+
+            if (cls == 2) {
+                // boundary: the draft tail must be strictly contiguous
+                // from position L-N on, so drop whatever an earlier
+                // partial state may hold (in practice the draft KV is
+                // empty here: front tokens were never decoded into it)
+                if (mtp_skipped[seq_id]) {
+                    llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                    mtp_skipped[seq_id] = 0;
+                }
+                const int32_t L = mtp_plan[seq_id].n_new;
+                if (u_end >= L - N) {
+                    // straddling: feed [L-N, u_end]; the first fed token
+                    // pairs with device row k0 - 1 in the loop below
+                    k_beg[seq_id] = beg + (L - N - u_start);
+                    k_end[seq_id] = end;
+                }
+                // exact boundary (rem_after == N): feed nothing; the
+                // bookkeeping below captures h(u_end) into pending_h
+                continue;
+            }
+
+            // interior tail, generation, bypass, or unclassifiable: full range
+            k_beg[seq_id] = beg;
+            k_end[seq_id] = end;
+        }
+
+        batch.clear();
+
+        if (dev_rows) {
+            GGML_ASSERT(batch_in.size() <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (k_beg[seq_id] >= 0 && k_beg[seq_id] == i_batch_beg[seq_id]) {
+                    llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                }
+            }
+        }
+
+        const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+
+        int32_t n_feed = 0;
+        for (int k = 0; k < batch_in.size(); ++k) {
+            const auto & t = batch_in.tokens[k];
+            const llama_seq_id seq_id = t.seq_id;
+            if (k < k_beg[seq_id] || k > k_end[seq_id]) {
+                continue;
+            }
+            const int32_t idx = batch.add(t.id, t.pos[0], seq_id, false);
+            if (dev_rows) {
+                // a token at batch index k pairs with device row k - 1; the
+                // first token of a seq fed from its batch start pairs with
+                // the reserved slot holding pending_h, exactly as in stock
+                batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
+            } else {
+                const float * h_row = k == i_batch_beg[seq_id]
+                    ? pending_h[seq_id].data()
+                    : h_tgt + (size_t) (k - 1) * n_embd;
+                batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+            }
+            n_feed++;
+        }
+
+        if (n_feed > 0) {
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 0) {
+                SPC_ERR("llama_process(ctx_dft) guided failed rc=%d\n", (int) rc);
+                return false;
+            }
+        }
+
+        // bookkeeping, identical to the stock path for every non-front seq
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const int32_t beg = i_batch_beg[seq_id];
+            const int32_t end = i_batch_end[seq_id];
+            if (beg < 0) {
+                continue;
+            }
+            if (is_front[seq_id]) {
+                verify_h_rows[seq_id] = 0;
+                continue;
+            }
+            const int32_t n_rows = end - beg + 1;
+            verify_h_rows[seq_id] = n_rows;
+            if (dev_rows) {
+                verify_row0[seq_id] = beg;
+                llama_get_embeddings_nextn_rows(ctx_tgt, end, 1, pending_h[seq_id].data());
+                continue;
+            }
+            verify_h[seq_id].resize((size_t) n_rows * n_embd);
+            for (int32_t i = 0; i < n_rows; ++i) {
+                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, beg + i);
+                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+            }
+            std::memcpy(pending_h[seq_id].data(),
+                    verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
+        }
+
+        return true;
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -2301,13 +2595,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     break;
                 }
             }
-            if (!has_embd) {
-                return process_deferred(batch_in, ctx_tgt, row_bytes);
-            }
-            // embedding batches (multimodal) keep the stock path; flush the
-            // queues first so the catch-up order is preserved
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                mtp_flush_queue(seq_id);
+            if (has_embd) {
+                // embedding batches (multimodal) keep the stock path; flush
+                // the queues first so the catch-up order is preserved
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    mtp_flush_queue(seq_id);
+                }
+            } else {
+                // [track1 commit 4] route by per-seq mode: generation-phase
+                // and short-prompt (bypass) seqs always run the stock
+                // device-row path below (part A); hinted prompt seqs run
+                // the guided skip path; unhinted prompt seqs (no server
+                // hint, e.g. CLI tools) keep the stage 1.3 deferred queue.
+                // A batch mixing an unhinted prompt seq with anything else
+                // keeps the deferred path for the whole batch, as in 1.3.
+                bool any_deferred = false;
+                bool any_guided   = false;
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0 || mtp_q_in_gen[seq_id]) {
+                        continue;
+                    }
+                    if (!mtp_plan[seq_id].active) {
+                        any_deferred = true;
+                    } else if (!mtp_plan[seq_id].bypass) {
+                        any_guided = true;
+                    }
+                }
+                if (any_deferred) {
+                    return process_deferred(batch_in, ctx_tgt, row_bytes);
+                }
+                if (any_guided) {
+                    return process_guided(batch_in, ctx_tgt, row_bytes);
+                }
+                // else: every seq is generation-phase or bypassed, so the
+                // stock path below handles the whole batch
             }
         }
 
@@ -2646,6 +2967,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             mtp_q_seg[seq_id].clear();
             mtp_q_next_pos[seq_id] = -1;
             mtp_q_in_gen[seq_id] = 0;
+            mtp_plan[seq_id].active = false;
+            mtp_skipped[seq_id]     = 0;
         }
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
@@ -3761,6 +4084,26 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+void common_speculative_prepare(common_speculative * spec, const common_batch & batch) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->prepare(batch);
+    }
+}
+
+void common_speculative_prompt_hint(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_base, int32_t n_prompt_new) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->prompt_hint(seq_id, pos_base, n_prompt_new);
+    }
 }
 
 void common_speculative_draft(common_speculative * spec) {
