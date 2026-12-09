@@ -14,6 +14,23 @@
 // llama_memory_hybrid plus a third cache with one indexer key per token, for block-sparse attention (qwen4exp QSA)
 // the indexer is a side buffer over the attention cells: same size, padding, streams and slots, so cell j is one token in both
 
+// Persistent state for llama_memory_hybrid_idx_context::set_input_kpool's incremental pool-table fill.
+// Owned by the graph input object, so it lives exactly as long as the input tensors whose contents it describes: a reused graph keeps its staging buffers, and the fill only rewrites the pools the layout changed since the last call.
+struct llama_kpool_input_cache {
+    const void * mem    = nullptr;                // the memory the cached layout state belongs to
+    const void * pcell  = nullptr;                // pool_cells staging buffer filled last
+    const void * pidx   = nullptr;                // pool_idxs  staging buffer filled last
+    int64_t      n_pool = -1;                     // padded pool count of the filled table
+    uint64_t     epoch  = 0;                      // layout epoch at fill time
+
+    std::array<uint64_t, LLAMA_MAX_SEQ> ver{};    // layout pools_ver written, per sequence
+    std::array<uint32_t, LLAMA_MAX_SEQ> cnt{};    // pools written, per sequence
+    std::array<uint32_t, LLAMA_MAX_SEQ> start{};  // packed table offset written, per sequence
+    std::array<bool,     LLAMA_MAX_SEQ> present{}; // whether the last fill wrote the sequence
+
+    std::vector<llama_pos> pool_end;              // packed pool_end shadow, one entry per written pool
+};
+
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
     llama_memory_hybrid_idx(
@@ -93,6 +110,11 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+
+    // exact rep-cell counts for set_input_kpool's pad selection, kept in sync with the layout through kpool_layout::rep_delta (mutable: set_input_kpool is const).
+    // a cell is counted once per live pool that ends on it: pools can share a rep cell (a seq_cp in a unified cache), so this is a count, not a flag
+    mutable std::vector<uint32_t> kpool_rep_cnt;
+    mutable int64_t               kpool_is_rep_cells = -1;  // n_cells the counts cover
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -196,11 +218,19 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
-    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-                         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+    // cache (optional): when the caller owns a llama_kpool_input_cache that outlives the call (the graph input object does), the pool table is filled incrementally
+    void         set_input_kpool(ggml_tensor *             pool_cells,
+                                 ggml_tensor *             pool_idxs,
+                                 ggml_tensor *             pool_mask,
+                                 ggml_tensor *             tail_idxs,
+                                 ggml_tensor *             sel_mask,
+                                 ggml_tensor *             new_pool_idxs,
+                                 ggml_tensor *             new_pool_rep,
+                                 const llama_ubatch *      ubatch,
+                                 ggml_tensor *             new_pool_pos = nullptr,
+                                 llama_kpool_input_cache * cache        = nullptr) const;
 
-private:
+  private:
     llama_memory_hybrid_idx * mem = nullptr;
 
     // streams per ubatch, read from the slot infos before ctx_idx takes them
