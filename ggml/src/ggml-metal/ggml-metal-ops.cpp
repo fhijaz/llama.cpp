@@ -4044,7 +4044,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         nb21 % 16 == 0 && nb22 % 16 == 0 && nb23 % 16 == 0 &&
         bid_src0.offs % 16 == 0 && bid_k.offs % 16 == 0 && bid_v.offs % 16 == 0 && bid_dst.offs % 16 == 0 &&
         n_kv_max_padded % 32 == 0 &&
-        (props_dev->fa_sparse_mma >= 2 || (int64_t) ne01*ne12*ne03 >= 256);
+        (props_dev->fa_sparse_mma >= 2 || (int64_t) ne01*ne12*ne03 >= GGML_METAL_MIN_THREADGROUPS);
 
     if (props_dev->fa_sparse_mma_debug && kv_indices) {
         GGML_LOG_INFO("flash_attn_ext sparse path=%s ne01=%d ne02=%d ne03=%d ne12=%d n_kv_max_padded=%d\n",
@@ -4243,11 +4243,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         };
 
         // queries and the K/V tile in half, scores and state in float, tile indices in int
-        const size_t smem = (8*256 + 32*256)*sizeof(ggml_fp16_t) + (8*32 + 16)*sizeof(float) + 32*sizeof(int32_t);
+        const size_t smem = (8*264 + 8*264)*sizeof(ggml_fp16_t) + (8*8*8 + 16)*sizeof(float) + 8*sizeof(int32_t);
 
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mma(lib, op);
 
-        GGML_ASSERT(128 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        GGML_ASSERT(256 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -4260,7 +4260,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01*ne12*ne03, 1, 1, 32, 4, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01*ne12*ne03, 1, 1, 32, 8, 1);
     } else if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
         // tensor API kernel
         const int nqptg = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG; // queries per threadgroup

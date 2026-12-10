@@ -75,14 +75,11 @@ static inline void flash_attn_ext_sparse_mma_gather(
         ushort tiisg,
         ushort sgitg) {
     // one simdgroup per row: 32 lanes x 16 bytes cover one 256 half row, padding rows are zero
-    FOR_UNROLL (short i = 0; i < 8; ++i) {
-        const short row = i*4 + sgitg;
-        const int   id  = sidx[row];
+    const int id = sidx[sgitg];
 
-        threadgroup uint4 * dst = (threadgroup uint4 *) (skv + row*256);
+    threadgroup uint4 * dst = (threadgroup uint4 *) (skv + sgitg*264);
 
-        dst[tiisg] = id >= 0 ? ((device const uint4 *) (src + (uint64_t) id*nb11))[tiisg] : uint4(0);
-    }
+    dst[tiisg] = id >= 0 ? ((device const uint4 *) (src + (uint64_t) id*nb11))[tiisg] : uint4(0);
 }
 
 kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
@@ -96,9 +93,9 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
-    constexpr short DK = 256;
     constexpr short DV = 256;
-    constexpr short NK = 32; // selected rows per tile
+    constexpr short NK = 8;   // selected rows per tile
+    constexpr short PK = 264; // padded shared row stride
 
     // head-major grid: tokens of one KV head are adjacent threadgroups
     const int iq1  = tgpig[0] % args.ne01;
@@ -107,12 +104,12 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
     const int iq2  = ikv2*8;
     const int ikv3 = iq3/(args.ne03/args.ne_12_3);
 
-    threadgroup half  * sq    = shmem;                                        // 8 x DK half
-    threadgroup half  * skv   = sq + 8*DK;                                    // NK x DK half, K then V
-    threadgroup float * ss    = (threadgroup float *) (skv + NK*DK);          // 8 x NK float, scores then P
-    threadgroup int   * sidx  = (threadgroup int *)   (ss + 8*NK);            // NK int
-    threadgroup float * sms   = (threadgroup float *) (sidx + NK);            // 8 float
-    threadgroup float * ssum  = sms + 8;                                      // 8 float
+    threadgroup half  * sq   = shmem;                                   // 8 x PK half
+    threadgroup half  * skv  = sq + 8*PK;                               // NK x PK half, K then V
+    threadgroup float * ss   = (threadgroup float *) (skv + NK*PK);     // 8 x 8 x NK float, QK partials then P
+    threadgroup int   * sidx = (threadgroup int *)   (ss + 8*8*NK);     // NK int
+    threadgroup float * sms  = (threadgroup float *) (sidx + NK);       // 8 float
+    threadgroup float * ssum = sms + 8;                                 // 8 float
 
     q += iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
     k += ikv2*args.nb12 + ikv3*args.nb13;
@@ -123,24 +120,22 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
         ((int64_t) (iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*args.ne31*args.n_kv_max_padded + (int64_t) (iq1%args.ne31)*args.n_kv_max_padded;
 
     // Q to shared memory as half, as in the dense and vec kernels
-    FOR_UNROLL (short i = 0; i < 2; ++i) {
-        const short h = i*4 + sgitg;
-
-        device const float4 * q4  = (device const float4 *) (q + h*args.nb02);
-        threadgroup  half4  * sq4 = (threadgroup half4 *) (sq + h*DK);
+    {
+        device const float4 * q4  = (device const float4 *) (q + sgitg*args.nb02);
+        threadgroup  half4  * sq4 = (threadgroup half4 *) (sq + sgitg*PK);
 
         sq4[tiisg]      = (half4) q4[tiisg];
         sq4[32 + tiisg] = (half4) q4[32 + tiisg];
     }
 
-    simdgroup_float8x8 lo[8];
+    simdgroup_float8x8 lo[4];
 
-    FOR_UNROLL (short i = 0; i < 8; ++i) {
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
         lo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     }
 
-    float M[2] = { -FLT_MAX/2, -FLT_MAX/2 };
-    float S[2] = { 0.0f, 0.0f };
+    float M = -FLT_MAX/2;
+    float S = 0.0f;
 
     for (int ic = 0; ic < args.n_kv_max_padded; ic += NK) {
         // the list is an ascending prefix followed by -1 padding
@@ -148,7 +143,7 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
             break;
         }
 
-        if (sgitg == 0) {
+        if (sgitg == 0 && tiisg < NK) {
             sidx[tiisg] = pidx[ic + tiisg];
         }
 
@@ -158,22 +153,23 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Q*K^T: each simdgroup takes 8 selected rows
+        // Q*K^T: each simdgroup takes 32 of DK and stores one partial score tile
         {
             simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
 
-            threadgroup const half * pk = skv + sgitg*8*DK;
+            threadgroup const half * pk = skv + sgitg*32;
+            threadgroup const half * pq = sq  + sgitg*32;
 
-            FOR_UNROLL (short i = 0; i < DK/16; ++i) {
+            FOR_UNROLL (short i = 0; i < 2; ++i) {
                 simdgroup_half8x8 mq[2];
                 simdgroup_half8x8 mk[2];
 
                 simdgroup_barrier(mem_flags::mem_none);
 
-                simdgroup_load(mq[0], sq + 16*i + 0, DK);
-                simdgroup_load(mq[1], sq + 16*i + 8, DK);
-                simdgroup_load(mk[0], pk + 16*i + 0, DK, 0, true);
-                simdgroup_load(mk[1], pk + 16*i + 8, DK, 0, true);
+                simdgroup_load(mq[0], pq + 16*i + 0, PK);
+                simdgroup_load(mq[1], pq + 16*i + 8, PK);
+                simdgroup_load(mk[0], pk + 16*i + 0, PK, 0, true);
+                simdgroup_load(mk[1], pk + 16*i + 8, PK, 0, true);
 
                 simdgroup_barrier(mem_flags::mem_none);
 
@@ -181,22 +177,24 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
                 simdgroup_multiply_accumulate(mqk, mq[1], mk[1], mqk);
             }
 
-            simdgroup_store(mqk, ss + sgitg*8, NK, 0, false);
+            simdgroup_store(mqk, ss + sgitg*8*NK, NK, 0, false);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         flash_attn_ext_sparse_mma_gather(v, args.nb21, skv, sidx, tiisg, sgitg);
 
-        // online softmax in float: each simdgroup takes 2 heads, one lane per selected row
-        FOR_UNROLL (short jj = 0; jj < 2; ++jj) {
-            const short h = 2*sgitg + jj;
+        // online softmax in float: one head per simdgroup, one lane per selected row
+        {
+            float s = -FLT_MAX/2;
 
-            float s = ss[h*NK + tiisg];
+            if (tiisg < NK && sidx[tiisg] >= 0) {
+                s = 0.0f;
 
-            if (sidx[tiisg] < 0) {
-                s = -FLT_MAX/2;
-            } else {
+                FOR_UNROLL (short i = 0; i < 8; ++i) {
+                    s += ss[i*8*NK + sgitg*NK + tiisg];
+                }
+
                 s *= args.scale;
 
                 if (args.logit_softcap != 0.0f) {
@@ -204,19 +202,21 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
                 }
             }
 
-            const float m = M[jj];
+            const float m = M;
 
-            M[jj] = simd_max(max(M[jj], s));
+            M = simd_max(max(M, s));
 
-            const float ms = exp(m - M[jj]);
-            const float p  = exp(s - M[jj]);
+            const float ms = exp(m - M);
+            const float p  = exp(s - M);
 
-            S[jj] = S[jj]*ms + simd_sum(p);
+            S = S*ms + simd_sum(p);
 
-            ss[h*NK + tiisg] = p;
+            if (tiisg < NK) {
+                ss[sgitg*NK + tiisg] = p;
+            }
 
             if (tiisg == 0) {
-                sms[h] = ms;
+                sms[sgitg] = ms;
             }
         }
 
@@ -226,30 +226,29 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
         {
             const float ms = sms[simdgroup_matrix_lane_row(tiisg)];
 
-            FOR_UNROLL (short i = 0; i < 8; ++i) {
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
                 lo[i].thread_elements()[0] *= ms;
                 lo[i].thread_elements()[1] *= ms;
             }
         }
 
-        // O = O + P*V with float P: each simdgroup takes 64 of the DV columns
-        FOR_UNROLL (short cc = 0; cc < NK/8; ++cc) {
+        // O = O + P*V with float P: each simdgroup takes 32 of the DV columns
+        {
             simdgroup_float8x8 mp;
 
-            simdgroup_load(mp, ss + cc*8, NK, 0, false);
+            simdgroup_load(mp, ss, NK, 0, false);
 
-            FOR_UNROLL (short i = 0; i < 8; ++i) {
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
                 simdgroup_half8x8 mv;
 
-                simdgroup_load(mv, skv + cc*8*DV + i*32 + sgitg*8, DV, 0, false);
+                simdgroup_load(mv, skv + i*64 + sgitg*8, PK, 0, false);
                 simdgroup_multiply_accumulate(lo[i], mp, mv, lo[i]);
             }
         }
     }
 
     if (tiisg == 0) {
-        ssum[2*sgitg + 0] = S[0];
-        ssum[2*sgitg + 1] = S[1];
+        ssum[sgitg] = S;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -258,7 +257,7 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
         const float sum   = ssum[simdgroup_matrix_lane_row(tiisg)];
         const float scale = sum == 0.0f ? 0.0f : 1.0f/sum;
 
-        FOR_UNROLL (short i = 0; i < 8; ++i) {
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
             lo[i].thread_elements()[0] *= scale;
             lo[i].thread_elements()[1] *= scale;
         }
@@ -267,7 +266,7 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
     // dst is contiguous [DV, n_head, n_batch, n_stream]
     device float * pdst = (device float *) dst + ((uint64_t) iq3*args.ne2*args.ne1 + (uint64_t) iq1*args.ne1 + iq2)*DV;
 
-    FOR_UNROLL (short i = 0; i < 8; ++i) {
-        simdgroup_store(lo[i], pdst + i*32 + sgitg*8, DV, 0, false);
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        simdgroup_store(lo[i], pdst + i*64 + sgitg*8, DV, 0, false);
     }
 }
