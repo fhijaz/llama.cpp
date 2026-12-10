@@ -2267,6 +2267,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_indices(params, tensor);
             } break;
+        case GGML_OP_INDEXER_TOP_K_INDICES:
+            {
+                ggml_compute_forward_indexer_top_k_indices(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2451,6 +2455,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
         case GGML_OP_TOP_K_INDICES:
+        case GGML_OP_INDEXER_TOP_K_INDICES:
             {
                 n_tasks = n_threads;
             } break;

@@ -311,6 +311,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_top_k_extra(tensor);
             } break;
+        case GGML_OP_INDEXER_TOP_K_INDICES:
+            {
+                res += ggml_metal_op_indexer_top_k_indices_extra(tensor);
+            } break;
         case GGML_OP_CONV_2D:
             {
                 res += ggml_metal_op_conv_2d_extra_tmp(tensor);

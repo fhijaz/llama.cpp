@@ -358,6 +358,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_indices(ctx, idx);
             } break;
+        case GGML_OP_INDEXER_TOP_K_INDICES:
+            {
+                n_fuse = ggml_metal_op_indexer_top_k_indices(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -1498,6 +1502,115 @@ int ggml_metal_op_top_k_indices(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[3]), 4);
     ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op),         5);
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, op->ne[1], 1, 1, 256, 1, 1);
+
+    return 1;
+}
+
+// one policy for scratch size and dispatch, measured at 100K pools: rows per threadgroup grow with the batch so a K tile is shared, and pools split to about 128 threadgroups
+// that is 64 partitions for one row, 32 at decode rows, two at 512 rows and a single pass from 1024 rows
+static void ggml_metal_indexer_top_k_config(const ggml_tensor * op, int32_t * n_part, int32_t * n_tok_tg) {
+    const int64_t n_pool  = op->src[3]->ne[0];
+    const int64_t n_batch = op->ne[1];
+
+    *n_tok_tg = n_batch <= 4 ? 1 : n_batch <= 8 ? 2 : n_batch <= 16 ? 4 : 8;
+
+    const int64_t n_tg = (n_batch + *n_tok_tg - 1)/(*n_tok_tg);
+    const int64_t part = std::clamp<int64_t>((128 + n_tg - 1)/n_tg, 1, 64);
+
+    *n_part = (int32_t) std::min(part, std::max<int64_t>(1, (n_pool + 63)/64));
+}
+
+size_t ggml_metal_op_indexer_top_k_indices_extra(const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_INDEXER_TOP_K_INDICES);
+
+    int32_t n_part;
+    int32_t n_tok_tg;
+    ggml_metal_indexer_top_k_config(op, &n_part, &n_tok_tg);
+
+    const size_t cand_cap = ggml_get_op_params_i32(op, 1) + 1536; // slack so compaction is rare, within the K tile it reuses
+    const size_t n_lists  = (size_t) op->ne[1]*n_part;
+
+    // candidate keys and explicit counts, after the dst padded to a 16 byte boundary
+    return GGML_PAD(ggml_nbytes(op), 16) - ggml_nbytes(op) + n_lists*cand_cap*sizeof(uint64_t) + n_lists*sizeof(int32_t);
+}
+
+int ggml_metal_op_indexer_top_k_indices(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    GGML_ASSERT(ggml_indexer_top_k_indices_valid(op));
+
+    int32_t n_part;
+    int32_t n_tok_tg;
+    ggml_metal_indexer_top_k_config(op, &n_part, &n_tok_tg);
+
+    const int32_t n_top  = ggml_get_op_params_i32(op, 1);
+    const int32_t n_pool = (int32_t) op->src[3]->ne[0];
+
+    int32_t n_sort = 1;
+    while (n_sort < n_top*op->src[5]->ne[0] + op->src[6]->ne[0]) {
+        n_sort *= 2;
+    }
+
+    ggml_metal_kargs_indexer_top_k_indices args = {
+        /*.n_kv       =*/ ggml_get_op_params_i32(op, 0),
+        /*.n_top      =*/ n_top,
+        /*.n_pool     =*/ n_pool,
+        /*.n_batch    =*/ (int32_t) op->ne[1],
+        /*.n_cells    =*/ (int32_t) op->src[1]->ne[1],
+        /*.n_part     =*/ n_part,
+        /*.part_pools =*/ (int32_t) ((((n_pool + n_part - 1)/n_part) + 63)/64*64),
+        /*.n_tok_tg   =*/ n_tok_tg,
+        /*.n_blk      =*/ (int32_t) op->src[5]->ne[0],
+        /*.n_extra    =*/ (int32_t) op->src[6]->ne[0],
+        /*.capacity   =*/ (int32_t) op->ne[0],
+        /*.n_sort     =*/ n_sort,
+        /*.cand_cap   =*/ n_top + 1536,
+        /*.nbq1       =*/ op->src[0]->nb[1],
+        /*.nbq2       =*/ op->src[0]->nb[2],
+        /*.nbk1       =*/ op->src[1]->nb[1],
+        /*.nbw1       =*/ op->src[2]->nb[1],
+        /*.nbr1       =*/ op->src[4]->nb[1],
+        /*.nbb1       =*/ op->src[5]->nb[1],
+        /*.nbe1       =*/ op->src[6]->nb[1],
+        /*.nb1        =*/ op->nb[1],
+    };
+
+    ggml_metal_buffer_id bid_cand = ggml_metal_get_buffer_id(op);
+    bid_cand.offs += GGML_PAD(ggml_nbytes(op), 16);
+    ggml_metal_buffer_id bid_counts = bid_cand;
+    bid_counts.offs += (size_t) op->ne[1]*n_part*args.cand_cap*sizeof(uint64_t);
+
+    {
+        auto pipeline = ggml_metal_library_get_pipeline_indexer_top_k_indices(ctx->lib, op, false);
+        GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256);
+
+        ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+        ggml_metal_encoder_set_bytes   (ctx->enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[3]), 4);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[4]), 5);
+        ggml_metal_encoder_set_buffer  (ctx->enc, bid_cand,   6);
+        ggml_metal_encoder_set_buffer  (ctx->enc, bid_counts, 7);
+        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, n_part, (op->ne[1] + n_tok_tg - 1)/n_tok_tg, 1, 32, OP_LIGHTNING_INDEXER_NSG, 1);
+
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+
+    {
+        auto pipeline = ggml_metal_library_get_pipeline_indexer_top_k_indices(ctx->lib, op, true);
+        GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256);
+
+        ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+        ggml_metal_encoder_set_bytes   (ctx->enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[5]), 1);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[6]), 2);
+        ggml_metal_encoder_set_buffer  (ctx->enc, bid_cand,   3);
+        ggml_metal_encoder_set_buffer  (ctx->enc, bid_counts, 4);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op), 5);
+        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, op->ne[1], 1, 1, 256, 1, 1);
+    }
 
     return 1;
 }

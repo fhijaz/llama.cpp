@@ -326,7 +326,8 @@ llama_context::llama_context(
     {
         const char * env = getenv("GGML_QSA_COMPACT");
         const bool enabled = env ? atoi(env) != 0 : true;
-        cparams.auto_qsa_compact = enabled && model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0;
+        // the fused indexer reads the pooled cache as f16, other cache types keep the dense path
+        cparams.auto_qsa_compact = enabled && model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0 && params.type_k == GGML_TYPE_F16;
         if (!enabled) {
             LLAMA_LOG_INFO("%s: GGML_QSA_COMPACT=0, disabling compact QSA attention\n", __func__);
         }

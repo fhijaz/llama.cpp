@@ -448,6 +448,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                     (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)));
         case GGML_OP_TOP_K_INDICES:
             return ggml_top_k_indices_valid(op);
+        case GGML_OP_INDEXER_TOP_K_INDICES:
+            return ggml_indexer_top_k_indices_valid(op);
         case GGML_OP_CUSTOM: {
             const char * id = ggml_internal_op_id(op);
             return id == NULL || ggml_cpu_internal_op_supported(id);

@@ -1120,9 +1120,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "TOP_K_INDICES",
+
+    "INDEXER_TOP_K_INDICES",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1241,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "top_k_indices(top_k, score, blocks, extra)",
+
+    "indexer_top_k_indices(q, k, weights, pool_cells, pool_range, pool_idxs, tail)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6914,6 +6918,41 @@ struct ggml_tensor * ggml_top_k_indices(
 
     ggml_set_op_params_i32(result, 0, n_kv);
     GGML_ASSERT(ggml_top_k_indices_valid(result));
+
+    return result;
+}
+
+// ggml_indexer_top_k_indices
+
+struct ggml_tensor * ggml_indexer_top_k_indices(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * pool_cells,
+        struct ggml_tensor  * pool_range,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail,
+        int32_t               n_kv,
+        int32_t               n_top,
+        int32_t               capacity) {
+    GGML_ASSERT(q && k && weights && pool_cells && pool_range && pool_idxs && tail);
+    GGML_ASSERT(capacity > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, capacity, q->ne[2], 1, 1);
+
+    result->op     = GGML_OP_INDEXER_TOP_K_INDICES;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = pool_cells;
+    result->src[4] = pool_range;
+    result->src[5] = pool_idxs;
+    result->src[6] = tail;
+
+    ggml_set_op_params_i32(result, 0, n_kv);
+    ggml_set_op_params_i32(result, 1, n_top);
+    GGML_ASSERT(ggml_indexer_top_k_indices_valid(result));
 
     return result;
 }

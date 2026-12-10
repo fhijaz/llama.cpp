@@ -2899,7 +2899,7 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
 }
 
 static bool ggml_backend_rpc_op_is_rejected(const struct ggml_tensor * op) {
-    return op->op == GGML_OP_TOP_K_INDICES || (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8]);
+    return op->op == GGML_OP_TOP_K_INDICES || op->op == GGML_OP_INDEXER_TOP_K_INDICES || (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8]);
 }
 
 // ask the server about the whole graph in a single round trip, unless every node already has an answer

@@ -437,6 +437,8 @@ extern "C" {
 
         GGML_OP_TOP_K_INDICES,
 
+        GGML_OP_INDEXER_TOP_K_INDICES,
+
         GGML_OP_COUNT,
     };
 
@@ -2622,6 +2624,35 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra,
             int32_t               n_kv,
+            int32_t               capacity);
+
+    // fused lightning indexer and compact top-k sparse attention indices, without dense scores or a pool mask
+    //
+    // q:          [DK,      NH, n_batch, 1] f32, rounded to f16 for the score dots
+    // k:          [DK,      n_cells, 1, 1]  f16 pooled key cache, rows can have a wider stride than DK
+    // weights:    [NH,      n_batch, 1, 1]  f32, prescaled head weights
+    // pool_cells: [n_pool,  1, 1, 1]        i32, cache row of each pool, out of range rows score as zero
+    // pool_range: [2,       n_batch, 1, 1]  i32, first visible pool and visible pool count of each row
+    // pool_idxs:  [n_blk,   n_pool, 1, 1]   i32, the member cells of each pool
+    // tail:       [n_extra, n_batch, 1, 1]  i32, cells of each row kept without a pick
+    // res:        [capacity, n_batch, 1, 1] i32
+    //
+    // a visible pool scores sum_h max(dot(q_h, k[pool_cells[p]]), 0)*weights[h], with no mask term
+    // selection takes min(visible, n_top) pools by ordered f32 score bits descending, then pool index ascending
+    // only then are picks with a score not above -inf dropped, with no backfill
+    // each result row is the unique kept and tail cells in [0, n_kv) in ascending order, followed by -1 padding
+    // Metal scores use the lightning indexer simdgroup matrix tile; the CPU reference rounds q to f16 but its dot order can differ
+    GGML_API struct ggml_tensor * ggml_indexer_top_k_indices(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * pool_cells,
+            struct ggml_tensor  * pool_range,
+            struct ggml_tensor  * pool_idxs,
+            struct ggml_tensor  * tail,
+            int32_t               n_kv,
+            int32_t               n_top,
             int32_t               capacity);
 
     // custom operators

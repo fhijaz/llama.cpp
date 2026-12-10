@@ -1403,6 +1403,30 @@ typedef struct {
 } ggml_metal_kargs_top_k_indices;
 
 typedef struct {
+    int32_t  n_kv;
+    int32_t  n_top;
+    int32_t  n_pool;
+    int32_t  n_batch;
+    int32_t  n_cells;
+    int32_t  n_part;
+    int32_t  part_pools;
+    int32_t  n_tok_tg;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int32_t  capacity;
+    int32_t  n_sort;
+    int32_t  cand_cap;
+    uint64_t nbq1;
+    uint64_t nbq2;
+    uint64_t nbk1;
+    uint64_t nbw1;
+    uint64_t nbr1;
+    uint64_t nbb1;
+    uint64_t nbe1;
+    uint64_t nb1;
+} ggml_metal_kargs_indexer_top_k_indices;
+
+typedef struct {
     int32_t  n_tokens;
     int32_t  n_iter;
     uint64_t nb_m0;

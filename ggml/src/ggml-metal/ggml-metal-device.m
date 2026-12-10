@@ -2031,6 +2031,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_top_k_indices_valid(op) && op->ne[0] <= 4096 &&
                 op->src[0]->ne[0]*op->src[2]->ne[0] + op->src[3]->ne[0] <= 4096 &&
                 op->nb[0] == sizeof(int32_t);
+        case GGML_OP_INDEXER_TOP_K_INDICES:
+            return ggml_indexer_top_k_indices_valid(op) && has_simdgroup_mm &&
+                op->src[0]->ne[0] == OP_LIGHTNING_INDEXER_DK && op->src[0]->ne[1] == 4 &&
+                op->src[5]->ne[0] == 4 && op->src[6]->ne[0] == 3 &&
+                ggml_get_op_params_i32(op, 1) <= 512 && op->ne[0] <= 4096 &&
+                op->src[0]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[1]->nb[1] % 16 == 0 &&
+                op->nb[0] == sizeof(int32_t);
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:

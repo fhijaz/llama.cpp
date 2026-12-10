@@ -30,7 +30,7 @@ static void ggml_backend_remoting_device_get_memory(ggml_backend_dev_t dev, size
 }
 
 static bool ggml_backend_remoting_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    if (ggml_flash_attn_ext_has_bias(op) || op->op == GGML_OP_TOP_K_INDICES ||
+    if (ggml_flash_attn_ext_has_bias(op) || op->op == GGML_OP_TOP_K_INDICES || op->op == GGML_OP_INDEXER_TOP_K_INDICES ||
         (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8])) {
         return false;
     }

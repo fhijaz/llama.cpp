@@ -11961,6 +11961,197 @@ struct test_top_k_indices : public test_case {
     }
 };
 
+// GGML_OP_INDEXER_TOP_K_INDICES
+// exact binary-fraction scores with tied groups and a zero point mass, so the CPU dot order cannot flip a pick
+// ranges cover empty, short, full and disjoint sequence intervals; tails cover 0 to 3 live cells
+struct test_indexer_top_k_indices : public test_case {
+    const int64_t n_pool;
+    const int64_t nb;
+    const int64_t pattern; // 0 tied groups, 1 ascending, 2 descending, 3 all tied
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_pool, nb, pattern);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double max_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return max_err();
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            result = std::max(result, (double) fabsf(a[i] - b[i]));
+        }
+        return result;
+    }
+
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
+    test_indexer_top_k_indices(int64_t n_pool, int64_t nb, int64_t pattern = 0)
+        : n_pool(n_pool), nb(nb), pattern(pattern) {}
+
+    int64_t n_cells() const { return n_pool + 16; }
+    int64_t n_kv()    const { return 4*n_pool + 16; }
+    int32_t pool_cell(int64_t p) const {
+        if (p % 997 == 500) {
+            return (int32_t) (n_cells() + 7);
+        }
+        if (p % 991 == 500) {
+            return -1;
+        }
+        return (int32_t) (n_cells() - 1 - p);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, nb);
+        ggml_set_name(q, "q");
+
+        // cache rows store a raw key then the pooled key, as in the model
+        ggml_tensor * storage = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, n_cells());
+        ggml_set_name(storage, "storage");
+        ggml_tensor * k = ggml_view_2d(ctx, storage, 128, n_cells(), storage->nb[1], 256);
+        ggml_set_name(k, "pooled");
+
+        ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, nb);
+        ggml_set_name(weights, "weights");
+        ggml_tensor * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_set_name(cells, "pool_cells");
+        ggml_tensor * range = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, nb);
+        ggml_set_name(range, "pool_range");
+        ggml_tensor * idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_pool);
+        ggml_set_name(idxs, "pool_idxs");
+        ggml_tensor * tail = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, nb);
+        ggml_set_name(tail, "tail");
+
+        const int64_t n_top = std::min<int64_t>(n_pool, 512);
+        ggml_tensor * out = ggml_indexer_top_k_indices(ctx, q, k, weights, cells, range, idxs, tail,
+                (int32_t) n_kv(), (int32_t) n_top, (int32_t) GGML_PAD(4*n_top + 3, 32));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "pooled") == 0) {
+                continue;
+            } else if (strcmp(t->name, "q") == 0) {
+                std::vector<float> data(ggml_nelements(t), 0.0f);
+                for (int64_t r = 0; r < nb; ++r) {
+                    for (int64_t h = 0; h < 4; ++h) {
+                        data[(r*4 + h)*128 + h] = 1.0f;
+                    }
+                    data[(r*4 + 0)*128 + 127] = 0.5f;
+                    data[(r*4 + 1)*128 + 64]  = (r % 4)*0.25f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "weights") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                for (int64_t r = 0; r < nb; ++r) {
+                    data[r*4 + 0] = 1.0f;
+                    data[r*4 + 1] = 0.5f;
+                    data[r*4 + 2] = 0.25f;
+                    data[r*4 + 3] = 1.0f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "storage") == 0) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(t), ggml_fp32_to_fp16(9.0f));
+                for (int64_t p = 0; p < n_pool; ++p) {
+                    const int32_t cell = pool_cell(p);
+                    if (cell < 0 || cell >= n_cells()) {
+                        continue;
+                    }
+                    ggml_fp16_t * row = data.data() + cell*256 + 128;
+                    for (int i = 0; i < 128; ++i) {
+                        row[i] = ggml_fp32_to_fp16(0.0f);
+                    }
+                    if (pattern == 3) {
+                        row[0] = ggml_fp32_to_fp16(0.5f);
+                    } else if (pattern == 1 || pattern == 2) {
+                        const int64_t v = pattern == 1 ? p : n_pool - 1 - p;
+                        row[0] = ggml_fp32_to_fp16((v/16)/512.0f);
+                        row[1] = ggml_fp32_to_fp16((v % 16)/8192.0f);
+                    } else {
+                        const int64_t g = p/16; // identical rows in groups, so thresholds land on ties
+                        if (g % 5 == 4) {
+                            row[0] = ggml_fp32_to_fp16(-1.0f); // rectified to the zero point mass
+                        } else {
+                            row[0]   = ggml_fp32_to_fp16(((g*37 + 11) % 67 - 20)/64.0f);
+                            row[1]   = ggml_fp32_to_fp16(((g*17) % 13 - 6)/32.0f);
+                            row[2]   = ggml_fp32_to_fp16(((g*29) % 11 - 5)/16.0f);
+                            row[3]   = ggml_fp32_to_fp16(((g*7) % 9 - 4)/32.0f);
+                            row[64]  = ggml_fp32_to_fp16(((g*13) % 9 - 4)/64.0f);
+                            row[127] = ggml_fp32_to_fp16(((g*3) % 7 - 3)/64.0f);
+                        }
+                        if (p == 3) {
+                            row[0] = ggml_fp32_to_fp16(INFINITY);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "pool_cells") == 0) {
+                std::vector<int32_t> data(n_pool);
+                for (int64_t p = 0; p < n_pool; ++p) {
+                    data[p] = pool_cell(p);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "pool_range") == 0) {
+                std::vector<int32_t> data(2*nb);
+                for (int64_t r = 0; r < nb; ++r) {
+                    int64_t p0 = 0;
+                    int64_t nv = n_pool;
+                    if (nb > 1) {
+                        switch (r % 8) {
+                            case 0: nv = 0; break;
+                            case 1: nv = std::min<int64_t>(n_pool, 3); break;
+                            case 2: nv = std::min<int64_t>(n_pool, 500); break;
+                            case 4: p0 = n_pool/2; nv = n_pool - p0; break;
+                            case 5: p0 = n_pool/3; nv = std::min<int64_t>(n_pool - p0, 700); break;
+                            case 7: p0 = n_pool - 1; nv = 1; break;
+                            default: break;
+                        }
+                    }
+                    data[r*2 + 0] = (int32_t) p0;
+                    data[r*2 + 1] = (int32_t) nv;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "pool_idxs") == 0) {
+                std::vector<int32_t> data(4*n_pool);
+                for (int64_t p = 0; p < n_pool; ++p) {
+                    for (int64_t j = 0; j < 4; ++j) {
+                        int64_t cell = p*4 + j;
+                        if (j == 3 && p % 29 == 0) {
+                            cell = p*4;
+                        } else if (j == 0 && p % 31 == 0) {
+                            cell = n_kv();
+                        }
+                        data[p*4 + j] = (int32_t) cell;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "tail") == 0) {
+                std::vector<int32_t> data(3*nb);
+                for (int64_t r = 0; r < nb; ++r) {
+                    for (int64_t j = 0; j < 3; ++j) {
+                        data[r*3 + j] = (int32_t) (j < r % 4 ? (r*7 + j*131) % n_kv() : (j == 2 ? -1 : n_kv()));
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -12888,6 +13079,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_top_k_indices(8192, 4, 1024, 512, 3, 4, 2080, 1));
     test_cases.emplace_back(new test_top_k_indices(8192, 4, 1024, 512, 3, 512, 2080));
     test_cases.emplace_back(new test_top_k_indices(8192, 4, 1024, 512, 3, 1024, 2080));
+
+    // fused indexer selection: pool and row counts split so the CPU reference stays bounded, no dense score tensor
+    // the largest cache here is 105016 rows of 512 bytes, about 54 MB per backend
+    test_cases.emplace_back(new test_indexer_top_k_indices(64, 1));
+    test_cases.emplace_back(new test_indexer_top_k_indices(64, 4));
+    test_cases.emplace_back(new test_indexer_top_k_indices(128, 4));
+    test_cases.emplace_back(new test_indexer_top_k_indices(129, 1));
+    test_cases.emplace_back(new test_indexer_top_k_indices(129, 4));
+    test_cases.emplace_back(new test_indexer_top_k_indices(512, 4));
+    test_cases.emplace_back(new test_indexer_top_k_indices(1024, 4));
+    test_cases.emplace_back(new test_indexer_top_k_indices(16384, 4));
+    test_cases.emplace_back(new test_indexer_top_k_indices(105000, 1));
+    test_cases.emplace_back(new test_indexer_top_k_indices(105000, 4));
+    test_cases.emplace_back(new test_indexer_top_k_indices(1024, 512));
+    test_cases.emplace_back(new test_indexer_top_k_indices(16384, 512));
+    test_cases.emplace_back(new test_indexer_top_k_indices(1024, 1024));
+    test_cases.emplace_back(new test_indexer_top_k_indices(16384, 1024));
+    test_cases.emplace_back(new test_indexer_top_k_indices(16384, 4, 1));
+    test_cases.emplace_back(new test_indexer_top_k_indices(16384, 4, 2));
+    test_cases.emplace_back(new test_indexer_top_k_indices(16384, 4, 3));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

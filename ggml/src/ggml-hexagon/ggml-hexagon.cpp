@@ -3258,7 +3258,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
     if (opt_opfilter && std::regex_match(ggml_op_desc(op), *opt_opfilter)) {
         return false;
     }
-    if (op->op == GGML_OP_TOP_K_INDICES || (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8])) {
+    if (op->op == GGML_OP_TOP_K_INDICES || op->op == GGML_OP_INDEXER_TOP_K_INDICES || (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8])) {
         return false;
     }
 

@@ -12017,6 +12017,99 @@ void ggml_compute_forward_top_k_indices(
     }
 }
 
+// ggml_compute_forward_indexer_top_k_indices
+
+void ggml_compute_forward_indexer_top_k_indices(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(ggml_indexer_top_k_indices_valid(dst));
+
+    const ggml_tensor * q          = dst->src[0];
+    const ggml_tensor * k          = dst->src[1];
+    const ggml_tensor * weights    = dst->src[2];
+    const ggml_tensor * pool_cells = dst->src[3];
+    const ggml_tensor * pool_range = dst->src[4];
+    const ggml_tensor * pool_idxs  = dst->src[5];
+    const ggml_tensor * tail       = dst->src[6];
+    const int64_t n_kv  = ggml_get_op_params_i32(dst, 0);
+    const int64_t n_top = ggml_get_op_params_i32(dst, 1);
+    const int64_t n_pool = pool_cells->ne[0];
+
+    // reference only: rows are the parallel unit, so one row over many pools is one thread
+    for (int64_t ir = params->ith; ir < dst->ne[1]; ir += params->nth) {
+        const int32_t * range = (const int32_t *) ((const char *) pool_range->data + ir*pool_range->nb[1]);
+        const int64_t p0 = std::clamp<int64_t>(range[0], 0, n_pool);
+        const int64_t nv = std::clamp<int64_t>(range[1], 0, n_pool - p0);
+
+        // q rounded to f16 and back, as the Metal tile stages it
+        std::vector<float> qh(q->ne[0]*q->ne[1]);
+        for (int64_t h = 0; h < q->ne[1]; ++h) {
+            const float * src = (const float *) ((const char *) q->data + h*q->nb[1] + ir*q->nb[2]);
+            for (int64_t i = 0; i < q->ne[0]; ++i) {
+                qh[h*q->ne[0] + i] = GGML_CPU_FP16_TO_FP32(GGML_CPU_FP32_TO_FP16(src[i]));
+            }
+        }
+        const float * w = (const float *) ((const char *) weights->data + ir*weights->nb[1]);
+
+        std::vector<uint64_t> keys;
+        keys.reserve(nv);
+        for (int64_t p = p0; p < p0 + nv; ++p) {
+            const int32_t cell = ((const int32_t *) pool_cells->data)[p];
+            const ggml_fp16_t * kr = cell >= 0 && cell < k->ne[1] ?
+                (const ggml_fp16_t *) ((const char *) k->data + cell*k->nb[1]) : nullptr;
+
+            float score = 0.0f;
+            for (int64_t h = 0; h < q->ne[1]; ++h) {
+                // 8-wide chunks in order, close to the Metal tile but not its hardware matrix accumulation
+                float qk = 0.0f;
+                if (kr) {
+                    for (int64_t i = 0; i < q->ne[0]; i += 8) {
+                        float chunk = 0.0f;
+                        for (int64_t j = i; j < std::min(i + 8, q->ne[0]); ++j) {
+                            chunk += qh[h*q->ne[0] + j]*GGML_CPU_FP16_TO_FP32(kr[j]);
+                        }
+                        qk += chunk;
+                    }
+                }
+                score += MAX(qk, 0.0f)*w[h];
+            }
+            keys.push_back(ggml_top_k_key(score, (int32_t) p));
+        }
+
+        const int64_t n_pick = std::min(nv, n_top);
+        std::partial_sort(keys.begin(), keys.begin() + n_pick, keys.end(), std::greater<uint64_t>());
+
+        std::vector<int32_t> cells;
+        cells.reserve(n_pick*pool_idxs->ne[0] + tail->ne[0]);
+        for (int64_t i = 0; i < n_pick; ++i) {
+            if (!(ggml_top_k_ui2f((uint32_t) (keys[i] >> 32)) > -INFINITY)) {
+                continue;
+            }
+            const int32_t p = (int32_t) ~(uint32_t) keys[i];
+            const int32_t * block = (const int32_t *) ((const char *) pool_idxs->data + p*pool_idxs->nb[1]);
+            for (int64_t j = 0; j < pool_idxs->ne[0]; ++j) {
+                if (block[j] >= 0 && block[j] < n_kv) {
+                    cells.push_back(block[j]);
+                }
+            }
+        }
+        const int32_t * extra = (const int32_t *) ((const char *) tail->data + ir*tail->nb[1]);
+        for (int64_t j = 0; j < tail->ne[0]; ++j) {
+            if (extra[j] >= 0 && extra[j] < n_kv) {
+                cells.push_back(extra[j]);
+            }
+        }
+
+        std::sort(cells.begin(), cells.end());
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+
+        int32_t * dst_row = (int32_t *) ((char *) dst->data + ir*dst->nb[1]);
+        for (int64_t j = 0; j < dst->ne[0]; ++j) {
+            dst_row[j] = j < (int64_t) cells.size() ? cells[j] : -1;
+        }
+    }
+}
+
 // ggml_compute_forward_rwkv_wkv7
 
 static void ggml_compute_forward_rwkv_wkv7_f32(

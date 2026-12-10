@@ -272,6 +272,73 @@ static inline bool ggml_top_k_indices_valid(const struct ggml_tensor * a) {
     return a->ne[0] >= top_k->ne[0]*blocks->ne[0] + extra->ne[0];
 }
 
+// order-preserving f32 bits, as in the Metal radix top-k
+static inline uint32_t ggml_top_k_f2ui(float x) {
+    uint32_t y;
+    memcpy(&y, &x, sizeof(y));
+    return (y & 0x80000000u) ? y ^ 0xffffffffu : y | 0x80000000u;
+}
+
+static inline float ggml_top_k_ui2f(uint32_t y) {
+    y = (y & 0x80000000u) ? y & 0x7fffffffu : y ^ 0xffffffffu;
+    float x;
+    memcpy(&x, &y, sizeof(x));
+    return x;
+}
+
+// descending unsigned order is score descending, then pool index ascending
+static inline uint64_t ggml_top_k_key(float score, int32_t pool) {
+    return ((uint64_t) ggml_top_k_f2ui(score) << 32) | (uint32_t) ~pool;
+}
+
+static inline bool ggml_indexer_top_k_indices_valid(const struct ggml_tensor * a) {
+    if (!a || a->op != GGML_OP_INDEXER_TOP_K_INDICES) {
+        return false;
+    }
+    for (int i = 0; i < 7; ++i) {
+        if (!a->src[i]) {
+            return false;
+        }
+    }
+
+    const struct ggml_tensor * q          = a->src[0];
+    const struct ggml_tensor * k          = a->src[1];
+    const struct ggml_tensor * weights    = a->src[2];
+    const struct ggml_tensor * pool_cells = a->src[3];
+    const struct ggml_tensor * pool_range = a->src[4];
+    const struct ggml_tensor * pool_idxs  = a->src[5];
+    const struct ggml_tensor * tail       = a->src[6];
+    const int32_t n_top = ggml_get_op_params_i32(a, 1);
+
+    if (a->type != GGML_TYPE_I32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 ||
+        weights->type != GGML_TYPE_F32 || pool_cells->type != GGML_TYPE_I32 || pool_range->type != GGML_TYPE_I32 ||
+        pool_idxs->type != GGML_TYPE_I32 || tail->type != GGML_TYPE_I32 || ggml_get_op_params_i32(a, 0) <= 0) {
+        return false;
+    }
+    if (q->ne[0] <= 0 || q->ne[1] <= 0 || q->ne[2] <= 0 || q->ne[3] != 1 || k->ne[1] <= 0 || pool_cells->ne[0] <= 0 ||
+        pool_idxs->ne[0] <= 0 || tail->ne[0] <= 0 || n_top <= 0 || n_top > pool_cells->ne[0]) {
+        return false;
+    }
+    if (a->ne[1] != q->ne[2] || a->ne[2] != 1 || a->ne[3] != 1 ||
+        k->ne[0] != q->ne[0] || k->ne[2] != 1 || k->ne[3] != 1 ||
+        weights->ne[0] != q->ne[1] || weights->ne[1] != q->ne[2] || weights->ne[2] != 1 || weights->ne[3] != 1 ||
+        pool_cells->ne[1] != 1 || pool_cells->ne[2] != 1 || pool_cells->ne[3] != 1 ||
+        pool_range->ne[0] != 2 || pool_range->ne[1] != q->ne[2] || pool_range->ne[2] != 1 || pool_range->ne[3] != 1 ||
+        pool_idxs->ne[1] != pool_cells->ne[0] || pool_idxs->ne[2] != 1 || pool_idxs->ne[3] != 1 ||
+        tail->ne[1] != q->ne[2] || tail->ne[2] != 1 || tail->ne[3] != 1) {
+        return false;
+    }
+    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) || weights->nb[0] != sizeof(float) ||
+        pool_cells->nb[0] != sizeof(int32_t) || pool_range->nb[0] != sizeof(int32_t) ||
+        pool_idxs->nb[0] != sizeof(int32_t) || tail->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    if (n_top > (INT64_MAX - tail->ne[0])/pool_idxs->ne[0]) {
+        return false;
+    }
+    return a->ne[0] >= n_top*pool_idxs->ne[0] + tail->ne[0];
+}
+
 struct ggml_map_custom1_op_params {
     ggml_custom1_op_t  fun;
     int                n_tasks;

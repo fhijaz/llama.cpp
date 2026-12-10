@@ -588,6 +588,73 @@ template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;
 
+// order-preserving f32 bits, as in the radix top-k
+static inline uint ggml_qsa_f2ui(float x) {
+    uint y = as_type<uint>(x);
+    return (y & 0x80000000u) != 0u ? y ^ 0xffffffffu : y | 0x80000000u;
+}
+
+static inline float ggml_qsa_ui2f(uint y) {
+    return as_type<float>((y & 0x80000000u) != 0u ? y & 0x7fffffffu : y ^ 0xffffffffu);
+}
+
+// descending unsigned order is score descending, then pool index ascending; a pool key is never 0
+static inline ulong ggml_qsa_key(float score, int pool) {
+    return ((ulong) ggml_qsa_f2ui(score) << 32) | (uint) ~pool;
+}
+
+static inline void ggml_qsa_write_cells(threadgroup int * cells, threadgroup int * offsets, int n_sort,
+        device int * dst_row, int capacity, ushort tiitg) {
+    constexpr int n_max = 4096;
+    constexpr int ntg   = 256;
+    constexpr int dead  = 2147483647;
+
+    // one thread per compare-exchange pair, so no lane sits out a stage
+    for (int k = 2; k <= n_sort; k *= 2) {
+        for (int j = k/2; j > 0; j /= 2) {
+            for (int t = tiitg; t < n_sort/2; t += ntg) {
+                const int i   = (t & (j - 1)) | ((t & ~(j - 1)) << 1);
+                const int ixj = i | j;
+                const int a = cells[i];
+                const int b = cells[ixj];
+                if ((i & k) == 0 ? a > b : a < b) {
+                    cells[i]   = b;
+                    cells[ixj] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    int count = 0;
+    for (int i = tiitg*(n_max/ntg); i < (tiitg + 1)*(n_max/ntg); ++i) {
+        count += cells[i] != dead && (i == 0 || cells[i] != cells[i - 1]) ? 1 : 0;
+    }
+    offsets[tiitg] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg == 0) {
+        int sum = 0;
+        for (int i = 0; i < ntg; ++i) {
+            const int n = offsets[i];
+            offsets[i] = sum;
+            sum += n;
+        }
+        offsets[ntg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int out = offsets[tiitg];
+    for (int i = tiitg*(n_max/ntg); i < (tiitg + 1)*(n_max/ntg); ++i) {
+        if (cells[i] != dead && (i == 0 || cells[i] != cells[i - 1])) {
+            dst_row[out++] = cells[i];
+        }
+    }
+    for (int i = offsets[ntg] + tiitg; i < capacity; i += ntg) {
+        dst_row[i] = -1;
+    }
+}
+
 // compact cells of the live top-k picks and the extra cells, one threadgroup per row
 kernel void kernel_top_k_indices(
         constant ggml_metal_kargs_top_k_indices & args,
@@ -625,46 +692,394 @@ kernel void kernel_top_k_indices(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int k = 2; k <= args.n_sort; k *= 2) {
-        for (int j = k/2; j > 0; j /= 2) {
-            for (int i = tiitg; i < args.n_sort; i += ntg) {
-                const int ixj = i ^ j;
-                if (ixj > i && ((i & k) == 0 ? cells[i] > cells[ixj] : cells[i] < cells[ixj])) {
-                    const int tmp = cells[i];
-                    cells[i] = cells[ixj];
-                    cells[ixj] = tmp;
+    ggml_qsa_write_cells(cells, offsets, args.n_sort, (device int *) (dst + ir*args.nb1), args.capacity, tiitg);
+}
+
+// the bin holding the desired-th key of a 256-bin histogram and the count above it, as in the radix top-k
+static inline void ggml_qsa_hist_bucket(threadgroup atomic_uint * hist, threadgroup uint * state, uint desired, ushort tiitg) {
+    if (tiitg < 32) {
+        const uint top = 255 - 8*tiitg;
+        uint c[8];
+        uint sum = 0;
+        for (uint j = 0; j < 8; ++j) {
+            c[j] = atomic_load_explicit(&hist[top - j], memory_order_relaxed);
+            sum += c[j];
+        }
+        uint acc = simd_prefix_exclusive_sum(sum);
+        const simd_vote::vote_t hit = simd_vote::vote_t(simd_ballot(acc + sum >= desired));
+        if (tiitg == (uint) ctz(hit)) {
+            uint b = top;
+            for (uint j = 0; j < 8; ++j) {
+                if (acc + c[j] >= desired) {
+                    b = top - j;
+                    break;
+                }
+                acc += c[j];
+            }
+            state[0] = b;
+            state[1] = acc;
+            state[2] = atomic_load_explicit(&hist[b], memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// keep the top n_top keys of one device candidate list and raise its threshold to the last kept key
+// keys are unique per pool, so the radix threshold is one key and at least n_top keys are present
+static inline void ggml_qsa_compact_list(device ulong * list, threadgroup ulong * cand, threadgroup atomic_uint * hist,
+        threadgroup uint * state, threadgroup atomic_int * count, threadgroup ulong * thr, int n_top, ushort tiitg) {
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    const int n = atomic_load_explicit(count, memory_order_relaxed);
+    for (int i = tiitg; i < n; i += 256) {
+        cand[i] = list[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong prefix  = 0;
+    uint  desired = n_top;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&hist[tiitg], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong hi_mask = shift + 8 >= 64 ? 0 : (~(ulong) 0 << (shift + 8));
+        for (int i = tiitg; i < n; i += 256) {
+            if ((cand[i] & hi_mask) == prefix) {
+                atomic_fetch_add_explicit(&hist[(cand[i] >> shift) & 0xff], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ggml_qsa_hist_bucket(hist, state, desired, tiitg);
+        prefix  |= (ulong) state[0] << shift;
+        desired -= state[1];
+    }
+
+    if (tiitg == 0) {
+        atomic_store_explicit(count, 0, memory_order_relaxed);
+        *thr = prefix;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tiitg; i < n; i += 256) {
+        if (cand[i] >= prefix) {
+            list[atomic_fetch_add_explicit(count, 1, memory_order_relaxed)] = cand[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+}
+
+// fused indexer score and partition-local selection: the lightning indexer tile math, reading the pooled cache through pool_cells
+// one threadgroup scores a partition of pools for up to 8 rows and keeps each row's top keys in device scratch
+// two rows share one 8-head matrix tile, so each row keeps its stock half Q, 16 sequential 8-wide chunks and serial head sum
+// the Q fragments stay in registers for the whole partition
+kernel void kernel_indexer_top_k_indices_score(
+        constant ggml_metal_kargs_indexer_top_k_indices & args,
+        device const char  * q,
+        device const char  * k,
+        device const char  * w,
+        device const int   * pool_cells,
+        device const char  * pool_range,
+        device       ulong * cand,
+        device       int   * counts,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short DK    = OP_LIGHTNING_INDEXER_DK;
+    constexpr short NH    = 4;
+    constexpr short NHPTG = OP_LIGHTNING_INDEXER_NHPTG;
+    constexpr short NKPSG = OP_LIGHTNING_INDEXER_NKPSG;
+    constexpr short NSG   = OP_LIGHTNING_INDEXER_NSG;
+    constexpr short NROW  = 8;
+    constexpr short NPAIR = NROW/2;
+
+    constexpr short DK4  = DK/4;
+    constexpr short DK8  = DK/8;
+    constexpr short DK16 = DK/16;
+    constexpr short NK   = NKPSG*NSG;
+    constexpr short NTG  = 32*NSG;
+
+    threadgroup half sk[NK * DK16 * 16];
+    threadgroup half4x4 * sk4x4 = (threadgroup half4x4 *) sk;
+    threadgroup half4 * sq4 = (threadgroup half4 *) sk; // Q is staged in the K tile, then held in registers
+    threadgroup half  * sq = sk;
+    threadgroup float s_w[NROW*NH];
+    threadgroup float sqk[NSG*NHPTG*NKPSG];
+    threadgroup ulong * s_cand = (threadgroup ulong *) sk; // compaction runs before the K tile loads
+    threadgroup ulong s_thr[NROW];
+    threadgroup atomic_int s_count[NROW];
+    threadgroup int   s_p0[NROW];
+    threadgroup int   s_p1[NROW];
+    threadgroup atomic_uint * s_hist = (threadgroup atomic_uint *) sqk; // compaction runs before the K tile loads
+    threadgroup uint  s_state[3];
+
+    const int i_part    = tgpig.x;
+    const int i_batch_0 = tgpig.y*args.n_tok_tg;
+    const int n_batch   = min(args.n_tok_tg, args.n_batch - i_batch_0);
+    const int p_part_0  = i_part*args.part_pools;
+    const int p_part_1  = min(args.n_pool, p_part_0 + args.part_pools);
+
+    if (tiitg < NROW) {
+        int p0 = 0;
+        int nv = 0;
+        if (tiitg < n_batch) {
+            device const int * range = (device const int *) (pool_range + (i_batch_0 + tiitg)*args.nbr1);
+            p0 = clamp(range[0], 0, args.n_pool);
+            nv = clamp(range[1], 0, args.n_pool - p0);
+        }
+        s_p0[tiitg]    = p0;
+        s_p1[tiitg]    = p0 + nv;
+        atomic_store_explicit(&s_count[tiitg], 0, memory_order_relaxed);
+        s_thr[tiitg]   = 0;
+    }
+    // stage each pair's Q tile [DK, NHPTG] and the weights once; a missing row is zero, as a padded head was
+    for (int i = tiitg; i < NPAIR*NHPTG*DK4; i += NTG) {
+        const int ih = (i/DK4) % NHPTG;
+        const int ib = (i/(NHPTG*DK4))*2 + ih/NH;
+        if (ib < n_batch) {
+            device const float4 * q4 = (device const float4 *) (q + (i_batch_0 + ib)*args.nbq2 + (ih % NH)*args.nbq1);
+            sq4[i] = half4(q4[i % DK4]);
+        } else {
+            sq4[i] = half4(0.0h);
+        }
+    }
+    if (tiitg < NROW*NH) {
+        const int ib = tiitg/NH;
+        s_w[tiitg] = ib < n_batch ? ((device const float *) (w + (i_batch_0 + ib)*args.nbw1))[tiitg % NH] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 mq[NPAIR][DK8];
+    FOR_UNROLL (short ip = 0; ip < NPAIR; ++ip) {
+        FOR_UNROLL (short i = 0; i < DK8; ++i) {
+            simdgroup_load(mq[ip][i], sq + ip*NHPTG*DK + 8*i, DK, 0, false);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i_kv_0 = p_part_0; i_kv_0 < p_part_1; i_kv_0 += NK) {
+        bool any = false;
+        for (int ib = 0; ib < n_batch; ++ib) {
+            any = any || (i_kv_0 < s_p1[ib] && i_kv_0 + NK > s_p0[ib]);
+        }
+        if (!any) {
+            continue;
+        }
+
+        // counts are stable here, so every simdgroup takes the same compaction branch
+        for (int ib = 0; ib < n_batch; ++ib) {
+            if (i_kv_0 < s_p1[ib] && i_kv_0 + NK > s_p0[ib] &&
+                atomic_load_explicit(&s_count[ib], memory_order_relaxed) + NK > args.cand_cap) {
+                ggml_qsa_compact_list(cand + ((ulong) ((i_batch_0 + ib)*args.n_part + i_part))*args.cand_cap,
+                        s_cand, s_hist, s_state, s_count + ib, s_thr + ib, args.n_top, tiitg);
+            }
+        }
+
+        for (short i = tiitg; i < NK*DK16; i += NTG) {
+            const short ik  = i/DK16;
+            const short i16 = i%DK16;
+            const int   p   = i_kv_0 + ik;
+            const int   cell = p < args.n_pool ? pool_cells[p] : -1;
+
+            half4x4 tmp;
+            if (cell >= 0 && cell < args.n_cells) {
+                tmp = ((device const half4x4 *) (k + cell*args.nbk1))[i16];
+            } else {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    tmp[j] = half4(0.0h);
+                }
+            }
+            sk4x4[i] = tmp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 mk[DK8];
+        FOR_UNROLL (short i = 0; i < DK8; ++i) {
+            simdgroup_load(mk[i], sk + sgitg*NKPSG*DK + 8*i, DK, 0, true);
+        }
+
+        FOR_UNROLL (short ip = 0; ip < NPAIR; ++ip) {
+            const int ib_0 = ip*2;
+            if (ib_0 < n_batch &&
+                ((i_kv_0 < s_p1[ib_0] && i_kv_0 + NK > s_p0[ib_0]) ||
+                 (ib_0 + 1 < n_batch && i_kv_0 < s_p1[ib_0 + 1] && i_kv_0 + NK > s_p0[ib_0 + 1]))) {
+                simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+                FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                    simdgroup_multiply_accumulate(mqk, mq[ip][i], mk[i], mqk);
+                }
+
+                threadgroup float * pqk = sqk + sgitg*NHPTG*NKPSG;
+
+                simdgroup_store(mqk, pqk, NKPSG, 0, false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tiisg < NKPSG) {
+                    const int p = i_kv_0 + sgitg*NKPSG + tiisg;
+                    FOR_UNROLL (short j = 0; j < 2; ++j) {
+                        const int ib = ib_0 + j;
+                        if (ib < n_batch && p >= s_p0[ib] && p < s_p1[ib]) {
+                            float score = 0.0f;
+                            FOR_UNROLL (short ih = 0; ih < NH; ++ih) {
+                                score += max(pqk[(j*NH + ih)*NKPSG + tiisg], 0.0f)*s_w[ib*NH + ih];
+                            }
+                            // keys are unique per pool, so atomic append order cannot change the selected set
+                            const ulong key = ggml_qsa_key(score, p);
+                            if (key > s_thr[ib]) {
+                                device ulong * list = cand + ((ulong) ((i_batch_0 + ib)*args.n_part + i_part))*args.cand_cap;
+                                list[atomic_fetch_add_explicit(&s_count[ib], 1, memory_order_relaxed)] = key;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int ib = 0; ib < n_batch; ++ib) {
+        const int i_batch = i_batch_0 + ib;
+        if (atomic_load_explicit(&s_count[ib], memory_order_relaxed) > args.n_top) {
+            ggml_qsa_compact_list(cand + ((ulong) (i_batch*args.n_part + i_part))*args.cand_cap,
+                    s_cand, s_hist, s_state, s_count + ib, s_thr + ib, args.n_top, tiitg);
+        }
+        if (tiitg == 0) {
+            counts[i_batch*args.n_part + i_part] = atomic_load_explicit(&s_count[ib], memory_order_relaxed);
+        }
+    }
+}
+
+// merge the partition lists of one row, drop dead picks, expand pools and tail to compact cells
+// the top keys come from a radix threshold over the device lists, so no list is ever sorted
+kernel void kernel_indexer_top_k_indices_merge(
+        constant ggml_metal_kargs_indexer_top_k_indices & args,
+        device const char  * pool_idxs,
+        device const char  * tail,
+        device const ulong * cand,
+        device const int   * counts,
+        device       char  * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int n_buf = 2048;
+    constexpr int ntg   = 256;
+    constexpr int dead  = 2147483647;
+
+    threadgroup ulong s_buf[n_buf];
+    threadgroup int   s_picks[512];
+    threadgroup int   s_counts[64];
+    threadgroup int   offsets[ntg + 1];
+    threadgroup atomic_uint s_hist[256];
+    threadgroup uint  s_state[3];
+    threadgroup atomic_int s_count;
+
+    const int ir = tgpig[0];
+    if (tiitg < args.n_part) {
+        s_counts[tiitg] = counts[ir*args.n_part + tiitg];
+    }
+    if (tiitg == 0) {
+        atomic_store_explicit(&s_count, 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int n_total = 0;
+    for (int part = 0; part < args.n_part; ++part) {
+        n_total += s_counts[part];
+    }
+
+    for (int i = tiitg; i < 512; i += ntg) {
+        s_picks[i] = -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // a key is never 0, so a zero threshold keeps every candidate when few enough are present
+    // otherwise radix rounds read the device lists until the survivors fit the threadgroup, then finish there
+    ulong thr  = 0;
+    int   n_tg = 0;
+    if (n_total > args.n_top) {
+        ulong prefix  = 0;
+        uint  desired = args.n_top;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            atomic_store_explicit(&s_hist[tiitg], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const ulong hi_mask = shift + 8 >= 64 ? 0 : (~(ulong) 0 << (shift + 8));
+            if (n_tg > 0) {
+                for (int i = tiitg; i < n_tg; i += ntg) {
+                    if ((s_buf[i] & hi_mask) == prefix) {
+                        atomic_fetch_add_explicit(&s_hist[(s_buf[i] >> shift) & 0xff], 1u, memory_order_relaxed);
+                    }
+                }
+            } else {
+                for (int part = 0; part < args.n_part; ++part) {
+                    device const ulong * list = cand + ((ulong) (ir*args.n_part + part))*args.cand_cap;
+                    for (int i = tiitg; i < s_counts[part]; i += ntg) {
+                        if ((list[i] & hi_mask) == prefix) {
+                            atomic_fetch_add_explicit(&s_hist[(list[i] >> shift) & 0xff], 1u, memory_order_relaxed);
+                        }
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            ggml_qsa_hist_bucket(s_hist, s_state, desired, tiitg);
+            prefix  |= (ulong) s_state[0] << shift;
+            desired -= s_state[1];
+
+            if (n_tg == 0 && shift > 0 && (int) (args.n_top - desired + s_state[2]) <= n_buf) {
+                const ulong mask = hi_mask | ((ulong) 0xff << shift);
+                for (int part = 0; part < args.n_part; ++part) {
+                    device const ulong * list = cand + ((ulong) (ir*args.n_part + part))*args.cand_cap;
+                    for (int i = tiitg; i < s_counts[part]; i += ntg) {
+                        if ((list[i] & mask) >= prefix) {
+                            s_buf[atomic_fetch_add_explicit(&s_count, 1, memory_order_relaxed)] = list[i];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                n_tg = atomic_load_explicit(&s_count, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tiitg == 0) {
+                    atomic_store_explicit(&s_count, 0, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
+        thr = prefix;
     }
 
-    int count = 0;
-    for (int i = tiitg*(n_max/ntg); i < (tiitg + 1)*(n_max/ntg); ++i) {
-        count += cells[i] != dead && (i == 0 || cells[i] != cells[i - 1]) ? 1 : 0;
+    if (n_tg > 0) {
+        for (int i = tiitg; i < n_tg; i += ntg) {
+            if (s_buf[i] >= thr) {
+                const int j = atomic_fetch_add_explicit(&s_count, 1, memory_order_relaxed);
+                s_picks[j] = ggml_qsa_ui2f((uint) (s_buf[i] >> 32)) > -INFINITY ? (int) ~(uint) s_buf[i] : -1;
+            }
+        }
+    } else {
+        for (int part = 0; part < args.n_part; ++part) {
+            device const ulong * list = cand + ((ulong) (ir*args.n_part + part))*args.cand_cap;
+            for (int i = tiitg; i < s_counts[part]; i += ntg) {
+                if (list[i] >= thr && list[i] != 0) {
+                    const int j = atomic_fetch_add_explicit(&s_count, 1, memory_order_relaxed);
+                    s_picks[j] = ggml_qsa_ui2f((uint) (list[i] >> 32)) > -INFINITY ? (int) ~(uint) list[i] : -1;
+                }
+            }
+        }
     }
-    offsets[tiitg] = count;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tiitg == 0) {
-        int sum = 0;
-        for (int i = 0; i < ntg; ++i) {
-            const int n = offsets[i];
-            offsets[i] = sum;
-            sum += n;
+    threadgroup int * cells = (threadgroup int *) s_buf;
+    device const int * extras = (device const int *) (tail + ir*args.nbe1);
+    const int n_block_cells = args.n_top*args.n_blk;
+    for (int i = tiitg; i < 4096; i += ntg) {
+        int cell = dead;
+        if (i < n_block_cells) {
+            const int p = s_picks[i/args.n_blk];
+            if (p >= 0) {
+                cell = ((device const int *) (pool_idxs + p*args.nbb1))[i%args.n_blk];
+            }
+        } else if (i < n_block_cells + args.n_extra) {
+            cell = extras[i - n_block_cells];
         }
-        offsets[ntg] = sum;
+        cells[i] = cell >= 0 && cell < args.n_kv ? cell : dead;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device int * dst_row = (device int *) (dst + ir*args.nb1);
-    int out = offsets[tiitg];
-    for (int i = tiitg*(n_max/ntg); i < (tiitg + 1)*(n_max/ntg); ++i) {
-        if (cells[i] != dead && (i == 0 || cells[i] != cells[i - 1])) {
-            dst_row[out++] = cells[i];
-        }
-    }
-    for (int i = offsets[ntg] + tiitg; i < args.capacity; i += ntg) {
-        dst_row[i] = -1;
-    }
+    ggml_qsa_write_cells(cells, offsets, args.n_sort, (device int *) (dst + ir*args.nb1), args.capacity, tiitg);
 }

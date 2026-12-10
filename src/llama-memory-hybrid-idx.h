@@ -163,6 +163,7 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        ggml_tensor * pooled_keys() const; // the flattened pooled cache, for inline pool_cells indirection
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -222,10 +223,11 @@ public:
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     // cache (optional): when the caller owns a llama_kpool_input_cache that outlives the
     // call (the graph input object does), the pool table is filled incrementally
+    // pool_range (I32 [2, n_tokens], optional): first visible pool and visible count per token, instead of pool_mask
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
-                         llama_kpool_input_cache * cache = nullptr) const;
+                         llama_kpool_input_cache * cache = nullptr, ggml_tensor * pool_range = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
