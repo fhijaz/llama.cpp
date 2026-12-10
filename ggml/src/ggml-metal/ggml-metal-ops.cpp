@@ -354,6 +354,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
             } break;
+        case GGML_OP_TOP_K_INDICES:
+            {
+                n_fuse = ggml_metal_op_top_k_indices(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -1452,6 +1456,48 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
             (k->ne[2] + nkptg - 1)/nkptg,
             (q->ne[2] + nbptg - 1)/nbptg,
             q->ne[3], 32, nsg, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_top_k_indices(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    GGML_ASSERT(ggml_top_k_indices_valid(op));
+    GGML_ASSERT(op->ne[0] <= 4096 && op->src[0]->ne[0]*op->src[2]->ne[0] + op->src[3]->ne[0] <= 4096);
+
+    const int64_t n_candidates = op->src[0]->ne[0]*op->src[2]->ne[0] + op->src[3]->ne[0];
+    int32_t n_sort = 1;
+    while (n_sort < n_candidates) {
+        n_sort *= 2;
+    }
+
+    ggml_metal_kargs_top_k_indices args = {
+        /*.n_kv     =*/ ggml_get_op_params_i32(op, 0),
+        /*.n_top    =*/ (int32_t) op->src[0]->ne[0],
+        /*.n_pick   =*/ (int32_t) op->src[1]->ne[0],
+        /*.n_blk    =*/ (int32_t) op->src[2]->ne[0],
+        /*.n_extra  =*/ (int32_t) op->src[3]->ne[0],
+        /*.capacity =*/ (int32_t) op->ne[0],
+        /*.n_sort   =*/ n_sort,
+        /*.nbk1     =*/ op->src[0]->nb[1],
+        /*.nbs1     =*/ op->src[1]->nb[1],
+        /*.nbb1     =*/ op->src[2]->nb[1],
+        /*.nbe1     =*/ op->src[3]->nb[1],
+        /*.nb1      =*/ op->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_indices(ctx->lib, op);
+    GGML_ASSERT(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256);
+
+    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+    ggml_metal_encoder_set_bytes   (ctx->enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[3]), 4);
+    ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op),         5);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, op->ne[1], 1, 1, 256, 1, 1);
 
     return 1;
 }
@@ -3375,10 +3421,9 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     return ne11_attn % OP_FLASH_ATTN_EXT_TENSOR_NCPSG == 0;
 }
 
-// returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
-// the mask (src[3]) remains the single source of truth: finite entries are the valid KV positions,
-// n_kv_max is only an upper bound on their number per mask row, used to size the index lists
-static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
+// returns the n_kv_max bound if the sparse path is available for this op, or 0 otherwise
+// dense sparse gathers finite mask entries; compact sparse reads the binary index lists in src[8]
+int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     // K/V row lists are handled by the dense kernels, not by the sparse path
@@ -3393,13 +3438,17 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         return 0;
     }
 
-    // the sparse indices are gathered from the mask
-    if (!op->src[3]) {
+    // bound the size of the index lists
+    if (n_kv_max > 4096) {
         return 0;
     }
 
-    // bound the size of the index lists
-    if (n_kv_max > 4096) {
+    if (op->src[8]) {
+        if (!ggml_flash_attn_ext_kv_indices_valid(op) ||
+            op->src[8]->ne[0] != GGML_PAD(n_kv_max, OP_FLASH_ATTN_EXT_VEC_NCPSG)) {
+            return 0;
+        }
+    } else if (!op->src[3]) {
         return 0;
     }
 
@@ -3678,6 +3727,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
+    if (op->src[8]) {
+        return 0;
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne3, op->src[3], ne);
 
     const int n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
@@ -3732,8 +3785,17 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS(uint64_t, nb1, op->src[1], nb);
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb2, op->src[2], nb);
-    GGML_TENSOR_LOCALS( int32_t, ne3, op->src[3], ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb3, op->src[3], nb);
+    const ggml_tensor * kv_indices = op->src[8];
+    const ggml_tensor * mask_or_indices = op->src[3] ? op->src[3] : kv_indices;
+    const int32_t ne30 = op->src[3] ? (int32_t) op->src[3]->ne[0] : 0;
+    const int32_t ne31 = mask_or_indices ? (int32_t) mask_or_indices->ne[1] : 0;
+    const int32_t ne32 = mask_or_indices ? (int32_t) mask_or_indices->ne[2] : 0;
+    const int32_t ne33 = mask_or_indices ? (int32_t) mask_or_indices->ne[3] : 0;
+    const uint64_t nb30 = op->src[3] ? op->src[3]->nb[0] : 0;
+    const uint64_t nb31 = op->src[3] ? op->src[3]->nb[1] : 0;
+    const uint64_t nb32 = op->src[3] ? op->src[3]->nb[2] : 0;
+    const uint64_t nb33 = op->src[3] ? op->src[3]->nb[3] : 0;
+    GGML_UNUSED(nb30);
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS( int32_t, nb,  op,         nb);
 
@@ -3836,6 +3898,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     // contiguous K/V buffers holding the rows referenced by the kv_rows lists
     ggml_metal_buffer_id bid_rows = bid_idx;
     bid_rows.offs += ggml_metal_op_flash_attn_ext_extra_idx(op);
+
+    GGML_ASSERT(!kv_indices || use_sparse);
+    if (kv_indices) {
+        bid_idx = ggml_metal_get_buffer_id(kv_indices);
+    }
 
     ggml_metal_buffer_id bid_k = bid_src1;
     ggml_metal_buffer_id bid_v = bid_src2;
@@ -4284,7 +4351,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         const bool has_kvpad = !use_sparse && ne11_attn % ncpsg != 0;
 
-        if (use_sparse) {
+        if (use_sparse && !kv_indices) {
             assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
 
             GGML_ASSERT(ne30 == ne11);

@@ -2365,6 +2365,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         if (ggml_flash_attn_ext_has_bias(op)) {
             return {false, "FLASH_ATTN_EXT with bias is not supported"};
         }
+        if (op->src[8] != nullptr) {
+            return {false, "FLASH_ATTN_EXT with compact K/V indices is not supported"};
+        }
 
         // K/V row lists (ggml_flash_attn_ext_rows) are not supported
         if (op->src[5] != nullptr) {

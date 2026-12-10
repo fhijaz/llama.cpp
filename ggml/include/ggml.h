@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_TOP_K_INDICES,
+
         GGML_OP_COUNT,
     };
 
@@ -2311,6 +2313,12 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Use a binary compact K/V index list instead of a dense mask.
+    // kv_indices: [capacity, n_batch, ne32, ne33] I32 and contiguous, with capacity >= n_kv_max. Each list is a strictly ascending unique prefix of at most n_kv_max K/V rows, followed by -1 padding. Listed rows have mask value 0 and unlisted rows are absent. The mask, K/V rows, and bias must be NULL, max_bias must be 0, and n_kv_max must be set first. NULL clears the indices.
+    GGML_API void ggml_flash_attn_ext_set_kv_indices(
+            struct ggml_tensor * a,
+            struct ggml_tensor * kv_indices);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
@@ -2596,6 +2604,25 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // compact top-k sparse attention indices: collect the cells of the live picks and the extra cells
+    //
+    // top_k:  [n_top,   n_batch, 1, 1] i32, picks of each row
+    // score:  [n_pick,  n_batch, 1, 1] f32, a pick is live when its score is above -inf
+    // blocks: [n_blk,   n_pick,  1, 1] i32, the member cells of each pick
+    // extra:  [n_extra, n_batch, 1, 1] i32, cells of each row kept without a pick
+    // res:    [capacity, n_batch, 1, 1] i32
+    //
+    // each result row is the unique cells in [0, n_kv) in ascending order, followed by -1 padding
+    // picks and cells out of range are skipped, and capacity must fit n_top*n_blk + n_extra cells
+    GGML_API struct ggml_tensor * ggml_top_k_indices(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra,
+            int32_t               n_kv,
+            int32_t               capacity);
 
     // custom operators
 

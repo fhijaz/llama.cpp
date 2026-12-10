@@ -1388,6 +1388,21 @@ typedef struct {
 } ggml_metal_kargs_top_k_mask;
 
 typedef struct {
+    int32_t  n_kv;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int32_t  capacity;
+    int32_t  n_sort;
+    uint64_t nbk1;
+    uint64_t nbs1;
+    uint64_t nbb1;
+    uint64_t nbe1;
+    uint64_t nb1;
+} ggml_metal_kargs_top_k_indices;
+
+typedef struct {
     int32_t  n_tokens;
     int32_t  n_iter;
     uint64_t nb_m0;

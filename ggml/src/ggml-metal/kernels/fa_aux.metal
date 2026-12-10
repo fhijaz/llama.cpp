@@ -587,3 +587,84 @@ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_
 template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
 template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_lightning_indexer_f8_e4m3")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_f8_e4m3, 2, dequantize_f8_e4m3>;
+
+// compact cells of the live top-k picks and the extra cells, one threadgroup per row
+kernel void kernel_top_k_indices(
+        constant ggml_metal_kargs_top_k_indices & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    constexpr int n_max = 4096;
+    constexpr int ntg   = 256;
+    constexpr int dead  = 2147483647;
+
+    threadgroup int cells[n_max];
+    threadgroup int offsets[ntg + 1];
+
+    const int ir = tgpig[0];
+    device const int   * picks  = (device const int   *) (top_k + ir*args.nbk1);
+    device const float * scores = (device const float *) (score + ir*args.nbs1);
+    device const int   * extras = (device const int   *) (extra + ir*args.nbe1);
+
+    const int n_block_cells = args.n_top*args.n_blk;
+    for (int i = tiitg; i < n_max; i += ntg) {
+        int cell = dead;
+        if (i < n_block_cells) {
+            const int p = picks[i/args.n_blk];
+            if (p >= 0 && p < args.n_pick && scores[p] > -INFINITY) {
+                cell = ((device const int *) (blocks + p*args.nbb1))[i%args.n_blk];
+            }
+        } else if (i < n_block_cells + args.n_extra) {
+            cell = extras[i - n_block_cells];
+        }
+        cells[i] = cell >= 0 && cell < args.n_kv ? cell : dead;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k = 2; k <= args.n_sort; k *= 2) {
+        for (int j = k/2; j > 0; j /= 2) {
+            for (int i = tiitg; i < args.n_sort; i += ntg) {
+                const int ixj = i ^ j;
+                if (ixj > i && ((i & k) == 0 ? cells[i] > cells[ixj] : cells[i] < cells[ixj])) {
+                    const int tmp = cells[i];
+                    cells[i] = cells[ixj];
+                    cells[ixj] = tmp;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    int count = 0;
+    for (int i = tiitg*(n_max/ntg); i < (tiitg + 1)*(n_max/ntg); ++i) {
+        count += cells[i] != dead && (i == 0 || cells[i] != cells[i - 1]) ? 1 : 0;
+    }
+    offsets[tiitg] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg == 0) {
+        int sum = 0;
+        for (int i = 0; i < ntg; ++i) {
+            const int n = offsets[i];
+            offsets[i] = sum;
+            sum += n;
+        }
+        offsets[ntg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device int * dst_row = (device int *) (dst + ir*args.nb1);
+    int out = offsets[tiitg];
+    for (int i = tiitg*(n_max/ntg); i < (tiitg + 1)*(n_max/ntg); ++i) {
+        if (cells[i] != dead && (i == 0 || cells[i] != cells[i - 1])) {
+            dst_row[out++] = cells[i];
+        }
+    }
+    for (int i = offsets[ntg] + tiitg; i < args.capacity; i += ntg) {
+        dst_row[i] = -1;
+    }
+}

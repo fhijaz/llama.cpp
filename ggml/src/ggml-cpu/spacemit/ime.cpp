@@ -952,6 +952,9 @@ class tensor_traits_common : public tensor_traits_base {
     bool work_size(int n_threads, const ggml_tensor * op, size_t & size) override {
         switch (op->op) {
             case GGML_OP_FLASH_ATTN_EXT:
+                if (op->src[8]) {
+                    return false;
+                }
                 {
                     const int     n_tasks = n_threads;
                     const int64_t neq2    = op->src[0]->ne[2];  // number of query heads
@@ -1047,8 +1050,8 @@ class tensor_traits_common : public tensor_traits_base {
                         return true;
                 }
             case GGML_OP_FLASH_ATTN_EXT:
-                // K/V row lists and bias are handled by the generic CPU path
-                if (op->src[5] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
+                // K/V row lists, compact indices, and bias are handled by the generic CPU path
+                if (op->src[5] != nullptr || op->src[8] != nullptr || ggml_flash_attn_ext_has_bias(op)) {
                     return false;
                 }
                 forward_flash_attn_ext_f16(params, op);

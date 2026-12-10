@@ -1860,6 +1860,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (ggml_flash_attn_ext_has_bias(op)) {
                 return false;
             }
+            if (op->src[8] && (op->src[0]->type != GGML_TYPE_F32 ||
+                               ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) == 0)) {
+                return false;
+            }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
                 const struct ggml_tensor * kv_rows = op->src[5];
@@ -2023,6 +2027,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[2] == NULL || op->src[2]->type == GGML_TYPE_F32) &&
                 (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_I32) &&
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
+        case GGML_OP_TOP_K_INDICES:
+            return ggml_top_k_indices_valid(op) && op->ne[0] <= 4096 &&
+                op->src[0]->ne[0]*op->src[2]->ne[0] + op->src[3]->ne[0] <= 4096 &&
+                op->nb[0] == sizeof(int32_t);
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:

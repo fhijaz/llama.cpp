@@ -3258,6 +3258,9 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
     if (opt_opfilter && std::regex_match(ggml_op_desc(op), *opt_opfilter)) {
         return false;
     }
+    if (op->op == GGML_OP_TOP_K_INDICES || (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8])) {
+        return false;
+    }
 
     // src_scale(op, 1) is an activation quantization hint for quantized-activation backends, ignored for F32/F16 activations
     bool supp = false;

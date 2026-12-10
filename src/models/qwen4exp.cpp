@@ -892,6 +892,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
+    if (cparams.qsa_compact) {
+        GGML_ASSERT(cparams.flash_attn);
+        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+
+        ggml_tensor * sel = ggml_top_k_indices(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
+                inp_kpool->n_kv, GGML_PAD((int64_t) inp_kpool->n_sel, 32));
+        res->add_fused_node({LLM_FUSED_OP_QSA_COMPACT, sel, il});
+        cb(sel, "indexer_kv_indices", il);
+
+        return sel;
+    }
+
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
@@ -1006,11 +1018,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
-    cb(sel, "kq_mask_qsa", il);
+    GGML_ASSERT(sel->ne[1] % n_stream == 0);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur;
+    if (cparams.qsa_compact) {
+        GGML_ASSERT(sel->type == GGML_TYPE_I32 && sel->ne[0] == GGML_PAD(n_sel, 32));
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        cb(sel, "kv_indices_qsa", il);
+        cur = build_attn_mha(q, k, v, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il,
+                nullptr, nullptr, sel);
+    } else {
+        GGML_ASSERT(sel->ne[0] == k->ne[2]);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        cb(sel, "kq_mask_qsa", il);
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

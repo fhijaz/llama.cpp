@@ -2898,6 +2898,10 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
     GGML_UNUSED(dev);
 }
 
+static bool ggml_backend_rpc_op_is_rejected(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_TOP_K_INDICES || (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8]);
+}
+
 // ask the server about the whole graph in a single round trip, unless every node already has an answer
 static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
@@ -2912,6 +2916,9 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
         std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
         for (int i = 0; i < graph->n_nodes; i++) {
             keys[i] = op_layout_key(graph->nodes[i]);
+            if (ggml_backend_rpc_op_is_rejected(graph->nodes[i])) {
+                ctx->supports_op_cache[keys[i]] = false;
+            }
             all_cached = all_cached && ctx->supports_op_cache.count(keys[i]) > 0;
         }
     }
@@ -2925,12 +2932,15 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
 
     std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
     for (int i = 0; i < graph->n_nodes; i++) {
-        ctx->supports_op_cache[keys[i]] = response[i] != 0;
+        ctx->supports_op_cache[keys[i]] = !ggml_backend_rpc_op_is_rejected(graph->nodes[i]) && response[i] != 0;
     }
 }
 
 // cached answer if the layout was seen, else ask the server about this op
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (ggml_backend_rpc_op_is_rejected(op)) {
+        return false;
+    }
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
     const uint64_t key = op_layout_key(op);
     {

@@ -3211,7 +3211,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * kv_indices) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3230,6 +3231,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    GGML_ASSERT(!kv_indices || (use_flash_attn && !kq_mask && !kv_rows && !bias && !bias_idxs));
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -3258,11 +3260,15 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+        if (kv_indices) {
+            res->add_fused_node({LLM_FUSED_OP_QSA_COMPACT, cur, il});
+        }
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        ggml_flash_attn_ext_set_kv_indices(cur, kv_indices);
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {

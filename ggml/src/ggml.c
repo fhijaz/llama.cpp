@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "TOP_K_INDICES",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "top_k_indices(top_k, score, blocks, extra)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5619,6 +5623,16 @@ void ggml_flash_attn_ext_set_n_kv_max(
     GGML_ASSERT(n_kv_max >= 0);
 
     ggml_set_op_params_i32(a, 4, n_kv_max);
+    GGML_ASSERT(!a->src[8] || ggml_flash_attn_ext_kv_indices_valid(a));
+}
+
+void ggml_flash_attn_ext_set_kv_indices(
+        struct ggml_tensor * a,
+        struct ggml_tensor * kv_indices) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+
+    a->src[8] = kv_indices;
+    GGML_ASSERT(!kv_indices || ggml_flash_attn_ext_kv_indices_valid(a));
 }
 
 void ggml_flash_attn_ext_set_sinks(
@@ -5711,6 +5725,7 @@ void ggml_flash_attn_ext_set_bias(
         struct ggml_tensor * bias,
         struct ggml_tensor * bias_idxs) {
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(!a->src[8] || (!bias && !bias_idxs));
     a->src[6] = bias;
     a->src[7] = bias_idxs;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
@@ -6872,6 +6887,33 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_top_k_indices
+
+struct ggml_tensor * ggml_top_k_indices(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra,
+        int32_t               n_kv,
+        int32_t               capacity) {
+    GGML_ASSERT(top_k && score && blocks && extra);
+    GGML_ASSERT(capacity > 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, capacity, top_k->ne[1], 1, 1);
+
+    result->op     = GGML_OP_TOP_K_INDICES;
+    result->src[0] = top_k;
+    result->src[1] = score;
+    result->src[2] = blocks;
+    result->src[3] = extra;
+
+    ggml_set_op_params_i32(result, 0, n_kv);
+    GGML_ASSERT(ggml_top_k_indices_valid(result));
 
     return result;
 }

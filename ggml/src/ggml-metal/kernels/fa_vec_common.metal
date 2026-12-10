@@ -308,6 +308,11 @@ kernel void kernel_flash_attn_ext_vec(
                         }
                     }
                 }
+            } else if (FC_flash_attn_ext_vec_has_sparse) {
+                // compact indices are binary: listed rows have mask value 0
+                FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                    sm[qq*C + tiisg] = (iq1*Q + qq) < args.ne01 && spidx[tiisg] >= 0 ? 0.0h : -MAXHALF;
+                }
             } else {
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                     if ((iq1*Q + qq) >= args.ne01) {
@@ -431,7 +436,7 @@ kernel void kernel_flash_attn_ext_vec(
                 }
 
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if (FC_flash_attn_ext_vec_has_mask &&
+                    if ((FC_flash_attn_ext_vec_has_mask || FC_flash_attn_ext_vec_has_sparse) &&
                        !FC_flash_attn_ext_vec_has_scap &&
                        !FC_flash_attn_ext_vec_has_bias) {
                         ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);

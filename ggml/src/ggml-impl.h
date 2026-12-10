@@ -215,6 +215,63 @@ static void ggml_set_op_params_f32(struct ggml_tensor * tensor, uint32_t i, floa
     ((float *)(tensor->op_params))[i] = value;
 }
 
+static inline bool ggml_flash_attn_ext_kv_indices_valid(const struct ggml_tensor * a) {
+    if (!a || a->op != GGML_OP_FLASH_ATTN_EXT || !a->src[0] || !a->src[1] || !a->src[2] || !a->src[8]) {
+        return false;
+    }
+    if (a->src[3] || a->src[5] || a->src[6] || a->src[7] || ggml_get_op_params_f32(a, 1) != 0.0f) {
+        return false;
+    }
+
+    const struct ggml_tensor * q       = a->src[0];
+    const struct ggml_tensor * indices = a->src[8];
+    const int32_t n_kv_max = ggml_get_op_params_i32(a, 4);
+
+    if (a->src[4] && (a->src[4]->type != GGML_TYPE_F32 || a->src[4]->ne[0] != q->ne[2])) {
+        return false;
+    }
+    return n_kv_max > 0 && indices->type == GGML_TYPE_I32 && ggml_is_contiguous(indices) &&
+           indices->ne[0] >= n_kv_max && indices->ne[1] == q->ne[1] &&
+           indices->ne[2] > 0 && indices->ne[3] > 0 &&
+           q->ne[1] > 0 && q->ne[2] % indices->ne[2] == 0 && q->ne[3] % indices->ne[3] == 0;
+}
+
+static inline bool ggml_top_k_indices_valid(const struct ggml_tensor * a) {
+    if (!a || a->op != GGML_OP_TOP_K_INDICES || !a->src[0] || !a->src[1] || !a->src[2] || !a->src[3]) {
+        return false;
+    }
+
+    const struct ggml_tensor * top_k  = a->src[0];
+    const struct ggml_tensor * score  = a->src[1];
+    const struct ggml_tensor * blocks = a->src[2];
+    const struct ggml_tensor * extra  = a->src[3];
+
+    if (a->type != GGML_TYPE_I32 || top_k->type != GGML_TYPE_I32 || score->type != GGML_TYPE_F32 ||
+        blocks->type != GGML_TYPE_I32 || extra->type != GGML_TYPE_I32 || ggml_get_op_params_i32(a, 0) <= 0) {
+        return false;
+    }
+    if (top_k->ne[0] <= 0 || top_k->ne[1] <= 0 || score->ne[0] <= 0 || blocks->ne[0] <= 0 || extra->ne[0] <= 0) {
+        return false;
+    }
+    if (a->ne[2] != 1 || a->ne[3] != 1 || top_k->ne[2] != 1 || top_k->ne[3] != 1 ||
+        score->ne[2] != 1 || score->ne[3] != 1 || blocks->ne[2] != 1 || blocks->ne[3] != 1 ||
+        extra->ne[2] != 1 || extra->ne[3] != 1) {
+        return false;
+    }
+    if (score->ne[1] != top_k->ne[1] || extra->ne[1] != top_k->ne[1] || a->ne[1] != top_k->ne[1] ||
+        blocks->ne[1] != score->ne[0]) {
+        return false;
+    }
+    if (top_k->nb[0] != sizeof(int32_t) || score->nb[0] != sizeof(float) ||
+        blocks->nb[0] != sizeof(int32_t) || extra->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    if (top_k->ne[0] > (INT64_MAX - extra->ne[0])/blocks->ne[0]) {
+        return false;
+    }
+    return a->ne[0] >= top_k->ne[0]*blocks->ne[0] + extra->ne[0];
+}
+
 struct ggml_map_custom1_op_params {
     ggml_custom1_op_t  fun;
     int                n_tasks;
