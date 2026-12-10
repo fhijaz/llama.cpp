@@ -231,6 +231,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         const struct ggml_tensor * op,
         enum ggml_type kv_type);
 
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mma(
+        ggml_metal_library_t lib,
+        const struct ggml_tensor * op);
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op);
@@ -323,6 +327,9 @@ struct ggml_metal_device_props {
     int gpu_family;
 
     int op_offload_min_batch_size;
+
+    int  fa_sparse_mma;       // 0 = vec, 1 = auto, 2 = ignore the threadgroup threshold
+    bool fa_sparse_mma_debug;
 };
 
 typedef struct ggml_metal_event * ggml_metal_event_t;

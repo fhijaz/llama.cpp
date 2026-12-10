@@ -19,15 +19,11 @@ struct mul_mv_mma_tile {
     uint64_t offset1;
 };
 
-// the A fragment row and the first B fragment column that lane l holds in an 8x8 simdgroup matrix
-inline short mul_mv_mma_lane_fm(ushort l) { return ((l/4) & 4) + ((l/2) % 4); }
-inline short mul_mv_mma_lane_fn(ushort l) { return ((l/4) & 2)*2 + (l % 2)*2; }
-
 template<short NT, short RT>
 inline mul_mv_mma_tile mul_mv_mma_tile_init(constant ggml_metal_kargs_mul_mv_ext & args, uint3 tgpig, ushort tiisg) {
     mul_mv_mma_tile tile;
-    tile.fm  = mul_mv_mma_lane_fm(tiisg);
-    tile.fn  = mul_mv_mma_lane_fn(tiisg);
+    tile.fm  = simdgroup_matrix_lane_row(tiisg);
+    tile.fn  = simdgroup_matrix_lane_col(tiisg);
     tile.i01 = tgpig.x*(8*NT);
     tile.i11 = tgpig.y*(8*RT);
     tile.i1m = tgpig.z;
@@ -99,8 +95,8 @@ inline void mul_mv_mma_store(
         const short l  = (idx % 64)/2;
         const short e  = idx % 2;
 
-        const int r0 = tile.i01 + 8*t  + mul_mv_mma_lane_fm(l);
-        const int r1 = tile.i11 + 8*rt + mul_mv_mma_lane_fn(l) + e;
+        const int r0 = tile.i01 + 8*t  + simdgroup_matrix_lane_row(l);
+        const int r1 = tile.i11 + 8*rt + simdgroup_matrix_lane_col(l) + e;
 
         if (r0 < args.ne01 && r1 < args.ne11) {
             const uint64_t i = (uint64_t) r1*args.ne0 + r0;

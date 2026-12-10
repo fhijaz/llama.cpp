@@ -22,6 +22,10 @@ using namespace metal;
 
 #define N_SIMDWIDTH 32 // assuming SIMD group size is 32
 
+// measured 8x8 simdgroup matrix lane mapping: the row and the first column a lane holds
+inline short simdgroup_matrix_lane_row(ushort l) { return ((l/4) & 4) + ((l/2) % 4); }
+inline short simdgroup_matrix_lane_col(ushort l) { return ((l/4) & 2)*2 + (l % 2)*2; }
+
 // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
 //
 // cmd:
