@@ -233,16 +233,21 @@ kernel void kernel_flash_attn_ext_sparse_mma_f16_dk256_dv256(
         }
 
         // O = O + P*V with float P: each simdgroup takes 32 of the DV columns
+        // the tile product accumulates from zero and folds into O once, so the large unnormalized O rounds once per tile instead of once per selected row
         {
             simdgroup_float8x8 mp;
 
             simdgroup_load(mp, ss, NK, 0, false);
 
             FOR_UNROLL (short i = 0; i < 4; ++i) {
-                simdgroup_half8x8 mv;
+                simdgroup_half8x8  mv;
+                simdgroup_float8x8 lo_tile = make_filled_simdgroup_matrix<float, 8>(0.0f);
 
                 simdgroup_load(mv, skv + i*64 + sgitg*8, PK, 0, false);
-                simdgroup_multiply_accumulate(lo[i], mp, mv, lo[i]);
+                simdgroup_multiply_accumulate(lo_tile, mp, mv, lo_tile);
+
+                lo[i].thread_elements()[0] += lo_tile.thread_elements()[0];
+                lo[i].thread_elements()[1] += lo_tile.thread_elements()[1];
             }
         }
     }
