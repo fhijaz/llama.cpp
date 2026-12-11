@@ -1302,6 +1302,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 dev->props.fa_sparse_mma       = getenv("GGML_METAL_FA_SPARSE_MMA") ? atoi(getenv("GGML_METAL_FA_SPARSE_MMA")) : 1;
                 dev->props.fa_sparse_mma_debug = getenv("GGML_METAL_FA_SPARSE_MMA_DEBUG") != NULL && atoi(getenv("GGML_METAL_FA_SPARSE_MMA_DEBUG")) != 0;
+                dev->props.mmid_grouped        = getenv("GGML_METAL_MMID_GROUPED") == NULL || atoi(getenv("GGML_METAL_MMID_GROUPED")) != 0;
 
                 dev->props.max_buffer_size            = dev->mtl_device.maxBufferLength;
                 dev->props.max_theadgroup_memory_size = dev->mtl_device.maxThreadgroupMemoryLength;

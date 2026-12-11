@@ -49,6 +49,30 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
+// Grouped few-token Q8_0 MUL_MAT_ID reads each expert row tile once for its selected columns.
+// Everything outside this shape keeps the stock dispatch exactly.
+bool ggml_metal_op_mul_mat_id_use_grouped(const struct ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * src2 = op->src[2];
+
+    const int64_t n_used   = src2->ne[0];
+    const int64_t n_tokens = src2->ne[1];
+
+    return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && src2->type == GGML_TYPE_I32 &&
+           op->type == GGML_TYPE_F32 &&
+           n_tokens >= 2 && n_tokens <= 8 && n_used >= 1 && n_used*n_tokens <= 64 &&
+           src0->ne[0] >= 256 && src0->ne[0] % 32 == 0 && src0->ne[3] == 1 &&
+           src1->ne[0] == src0->ne[0] && (src1->ne[1] == 1 || src1->ne[1] == n_used) &&
+           src1->ne[2] == n_tokens && src1->ne[3] == 1 &&
+           src2->ne[2] == 1 && src2->ne[3] == 1 &&
+           op->ne[0] == src0->ne[1] && op->ne[1] == n_used && op->ne[2] == n_tokens && op->ne[3] == 1 &&
+           src0->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) && src0->nb[1] % 2 == 0 && src0->nb[2] % 2 == 0 &&
+           src1->nb[0] == sizeof(float) && src1->nb[1] % 4 == 0 && src1->nb[2] % 4 == 0 &&
+           src2->nb[0] == sizeof(int32_t) && src2->nb[1] % 4 == 0 &&
+           ggml_is_contiguous(op) && !ggml_is_transposed(src0) && !ggml_is_transposed(src1);
+}
+
 // the most src1 rows of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
 
