@@ -1150,13 +1150,23 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = llama_dflash_token_reserve(model, std::min(cparams.n_ctx, cparams.n_ubatch), n_seqs);
+        const uint32_t n_tokens_full = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = llama_dflash_token_reserve(model, n_tokens_full, n_seqs);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_max, mctx.get());
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
+        }
+
+        // [track6] mirror sched_reserve: a capped DFlash draft also needs
+        // the full-ubatch injection graph, or the next injection reallocates
+        if (llama_dflash_reserve_cap(model)) {
+            gf = graph_reserve(n_tokens_full, 1, 1, mctx.get(), false, nullptr, /*embd =*/ true);
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to reserve injection graph after the memory update\n", __func__);
+            }
         }
     }
 
