@@ -1305,9 +1305,13 @@ public:
 
     // [track6] turn target layer-input materialization off iff every sequence
     // in the batch is pure front (its taps will never be read); process()
-    // decode itself clears the one-shot flag on every return path
+    // decode itself clears the one-shot flag on every return path.
+    // Device features keep the writes: dropping the set_rows nodes changes
+    // the graph node count, which discards the full-context scheduler
+    // reserve, so the growing n_kv graphs then reallocate at every ubatch.
+    // The unread rows are overwritten by the tail, as in the stock path.
     void prepare(const common_batch & batch_in) override {
-        if (swa_tail <= 0 || batch_in.size() <= 0) {
+        if (swa_tail <= 0 || use_dev_features || batch_in.size() <= 0) {
             return;
         }
         std::vector<int32_t> beg(n_seq, -1), end(n_seq, -1);
