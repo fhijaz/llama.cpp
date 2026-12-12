@@ -1039,6 +1039,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t   n_new    = 0; // new prompt tokens this turn
     };
     std::vector<dflash_turn_plan> tail_plan; // [n_seq]
+    std::vector<int32_t> tail_beg, tail_end; // prepare() scratch, [n_seq]
     bool tail_taps_off = false; // this impl currently holds target layer-input materialization off
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
@@ -1119,6 +1120,8 @@ protected:
         }
 
         tail_plan.assign(n_seq, {});
+        tail_beg.assign(n_seq, -1);
+        tail_end.assign(n_seq, -1);
         {
             const char * env = getenv("LLAMA_DFLASH_SWA_TAIL");
             if (swa_bound == 0 && n_swa_dft > 1 &&
@@ -1228,8 +1231,10 @@ protected:
         }
         const llama_pos p_beg = batch_in.tokens[beg].pos[0];
         const llama_pos p_end = batch_in.tokens[end].pos[0];
-        if (p_end - p_beg != end - beg) {
-            return -1; // non-contiguous (M-RoPE, gaps): stock
+        for (int32_t k = beg + 1; k <= end; ++k) {
+            if (batch_in.tokens[k].pos[0] != batch_in.tokens[k - 1].pos[0] + 1) {
+                return -1; // non-contiguous (M-RoPE, gaps, reordering): stock
+            }
         }
         if (p_beg < plan.pos_base || p_end >= plan.pos_base + plan.n_new) {
             return -1; // outside or straddling the hinted prompt: stock
@@ -1317,7 +1322,10 @@ public:
         if (swa_tail <= 0 || use_dev_features || batch_in.size() <= 0) {
             return;
         }
-        std::vector<int32_t> beg(n_seq, -1), end(n_seq, -1);
+        auto & beg = tail_beg;
+        auto & end = tail_end;
+        std::fill(beg.begin(), beg.end(), -1);
+        std::fill(end.begin(), end.end(), -1);
         for (int32_t k = 0; k < batch_in.size(); ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
             if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
