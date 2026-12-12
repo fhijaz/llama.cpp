@@ -1406,17 +1406,12 @@ public:
                     // for every query at or after the prompt end. Absolute
                     // positions are kept, so RoPE and cache cells match stock.
                     start_offset = skip;
-                    if (start_offset < n_rows) {
-                        // A cached-prefix turn longer than the tail leaves a position gap between the draft KV and the tail, which the memory module rejects.
-                        // The old cells are outside the window of every query at or after the prompt end, so drop the sequence at the first tail row.
-                        // That row can also start a batch when the skipped front is a whole number of batches, so this cannot require skip > 0.
-                        const auto & plan = tail_plan[seq_id];
-                        const llama_pos tail_start = plan.pos_base + plan.n_new - swa_tail;
-                        const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
-                        const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                        if (p_first == tail_start && p_last >= 0 && p_first != p_last + 1) {
-                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-                        }
+                    if (start_offset == n_rows) {
+                        // Pure front: the old cells are outside the window of
+                        // every query at or after the prompt end. Drop them
+                        // now, so an abort here cannot leave a stale sequence
+                        // for a later short or media turn to inject after.
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                     }
                 }
             }
@@ -1433,6 +1428,18 @@ public:
                     if (p_last >= 0 && p_first != p_last + 1) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                     }
+                }
+            }
+            if (swa_tail > 0 && start_offset < n_rows) {
+                // The memory module requires consecutive positions. A tail
+                // start, an aborted front followed by a short or media turn,
+                // and any other discontinuity all leave the first injected
+                // row after a gap (or over old cells); the old cells cannot
+                // be kept, so drop the sequence unconditionally.
+                const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                if (p_last >= 0 && p_first != p_last + 1) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                 }
             }
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
