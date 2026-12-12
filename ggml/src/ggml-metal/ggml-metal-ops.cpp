@@ -1508,10 +1508,7 @@ int ggml_metal_op_top_k_indices(ggml_metal_op_t ctx, int idx) {
 
 // one policy for scratch size and dispatch, measured at 100K pools: rows per threadgroup grow with the batch so a K tile is shared, and pools split to about 128 threadgroups
 // that is 64 partitions for one row, 32 at decode rows, two at 512 rows and a single pass from 1024 rows
-static void ggml_metal_indexer_top_k_config(const ggml_tensor * op, int32_t * n_part, int32_t * n_tok_tg) {
-    const int64_t n_pool  = op->src[3]->ne[0];
-    const int64_t n_batch = op->ne[1];
-
+static void ggml_metal_indexer_top_k_config(int64_t n_pool, int64_t n_batch, int32_t * n_part, int32_t * n_tok_tg) {
     *n_tok_tg = n_batch <= 4 ? 1 : n_batch <= 8 ? 2 : n_batch <= 16 ? 4 : 8;
 
     const int64_t n_tg = (n_batch + *n_tok_tg - 1)/(*n_tok_tg);
@@ -1520,18 +1517,30 @@ static void ggml_metal_indexer_top_k_config(const ggml_tensor * op, int32_t * n_
     *n_part = (int32_t) std::min(part, std::max<int64_t>(1, (n_pool + 63)/64));
 }
 
+static void ggml_metal_indexer_top_k_config(const ggml_tensor * op, int32_t * n_part, int32_t * n_tok_tg) {
+    ggml_metal_indexer_top_k_config(op->src[3]->ne[0], op->ne[1], n_part, n_tok_tg);
+}
+
 size_t ggml_metal_op_indexer_top_k_indices_extra(const ggml_tensor * op) {
     GGML_ASSERT(op->op == GGML_OP_INDEXER_TOP_K_INDICES);
 
-    int32_t n_part;
-    int32_t n_tok_tg;
-    ggml_metal_indexer_top_k_config(op, &n_part, &n_tok_tg);
-
     const size_t cand_cap = ggml_get_op_params_i32(op, 1) + 1536; // slack so compaction is rare, within the K tile it reuses
-    const size_t n_lists  = (size_t) op->ne[1]*n_part;
+    size_t scratch = 0;
+
+    // partitions drop at batch thresholds, so at large pool counts 6 rows need more candidate scratch than 8 and 1016 more than 1024
+    // plan the largest scratch for any batch up to this one, at the same pool count and candidate capacity, so a reserve is never discarded by a smaller batch
+    // dispatch still uses the actual config, whose scratch ends at or before the planned end
+    for (int64_t n_batch = 1; n_batch <= op->ne[1]; ++n_batch) {
+        int32_t n_part;
+        int32_t n_tok_tg;
+        ggml_metal_indexer_top_k_config(op->src[3]->ne[0], n_batch, &n_part, &n_tok_tg);
+
+        const size_t n_lists = (size_t) n_batch*n_part;
+        scratch = std::max(scratch, n_lists*cand_cap*sizeof(uint64_t) + n_lists*sizeof(int32_t));
+    }
 
     // candidate keys and explicit counts, after the dst padded to a 16 byte boundary
-    return GGML_PAD(ggml_nbytes(op), 16) - ggml_nbytes(op) + n_lists*cand_cap*sizeof(uint64_t) + n_lists*sizeof(int32_t);
+    return GGML_PAD(ggml_nbytes(op), 16) - ggml_nbytes(op) + scratch;
 }
 
 int ggml_metal_op_indexer_top_k_indices(ggml_metal_op_t ctx, int idx) {
