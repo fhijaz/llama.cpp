@@ -15884,10 +15884,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
 
     // [track6] Qwen4 DFlash2 verify widths: grouped Q8_0 MUL_MAT_ID at
-    // 5-8 tokens x 8 experts (40-64 assignments, the grouped kernel cap),
+    // 1-8 tokens x 8 experts (8-64 assignments, the grouped kernel cap),
     // gate/up shape broadcast and down shape per-expert, fewer mats than the
     // model only to keep the test tensors modest
-    for (int n : {5, 6, 7, 8}) {
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 8, true,  512, n, 2048));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 8, false, 2048, n, 512));
     }
