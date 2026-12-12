@@ -4325,9 +4325,13 @@ private:
                         // so draft-mtp can skip front-of-prompt work when
                         // --mtp-prefill-tail is set; text tasks that can
                         // speculate only (media chunks keep the stock path)
-                        if (spec && slot.can_speculate() && slot.task->tokens.find_next_media_chunk(0).first == nullptr) {
-                            common_speculative_prompt_hint(spec.get(), slot.id,
-                                    slot.prompt.tokens.pos_next(), slot.task->n_tokens() - n_past);
+                        if (spec && slot.can_speculate()) {
+                            if (slot.task->tokens.find_next_media_chunk(0).first == nullptr) {
+                                common_speculative_prompt_hint(spec.get(), slot.id,
+                                        slot.prompt.tokens.pos_next(), slot.task->n_tokens() - n_past);
+                            } else {
+                                common_speculative_prompt_unhinted(spec.get(), slot.id);
+                            }
                         }
 
                         // this is to signal the client that the request has started processing

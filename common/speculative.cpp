@@ -221,6 +221,7 @@ struct common_speculative_impl {
     // [track1 commit 4] optional hooks, see common_speculative_prepare/prompt_hint
     virtual void prepare(const common_batch & /*batch*/) {}
     virtual void prompt_hint(llama_seq_id /*seq_id*/, llama_pos /*pos_base*/, int32_t /*n_prompt_new*/) {}
+    virtual void prompt_unhinted(llama_seq_id /*seq_id*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1268,6 +1269,9 @@ public:
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        if (seq_id < (llama_seq_id) tail_plan.size()) {
+            tail_plan[seq_id].active = false;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -1289,6 +1293,14 @@ public:
             return;
         }
         tail_plan[seq_id] = { n_prompt_new > 0, pos_base, n_prompt_new };
+    }
+
+    // a turn without a hint (media) must not reuse an earlier turn plan
+    void prompt_unhinted(llama_seq_id seq_id) override {
+        tail_restore_taps();
+        if (seq_id >= 0 && seq_id < (llama_seq_id) tail_plan.size()) {
+            tail_plan[seq_id].active = false;
+        }
     }
 
     // [track6] turn target layer-input materialization off iff every sequence
@@ -1384,22 +1396,20 @@ public:
             int32_t start_offset = 0;
             {
                 const int32_t skip = tail_skip_rows(seq_id, batch_in, i_batch_beg[seq_id], i_batch_end[seq_id]);
-                if (skip > 0) {
+                if (skip >= 0) {
                     // exact all-SWA tail: positions before the tail are masked
                     // for every query at or after the prompt end. Absolute
                     // positions are kept, so RoPE and cache cells match stock.
                     start_offset = skip;
                     if (start_offset < n_rows) {
-                        // [track6] a cached-prefix turn longer than the tail leaves a
-                        // position gap between the draft KV and the tail, which the
-                        // memory module rejects (positions must be consecutive).
-                        // The old cells are all outside the window of every query at
-                        // or after the prompt end, so drop the sequence, as the
-                        // swa_bound path below does. Found by the Stage 6.4 W2
-                        // continuation (draft pos_max 384950, tail start 393081).
+                        // A cached-prefix turn longer than the tail leaves a position gap between the draft KV and the tail, which the memory module rejects.
+                        // The old cells are outside the window of every query at or after the prompt end, so drop the sequence at the first tail row.
+                        // That row can also start a batch when the skipped front is a whole number of batches, so this cannot require skip > 0.
+                        const auto & plan = tail_plan[seq_id];
+                        const llama_pos tail_start = plan.pos_base + plan.n_new - swa_tail;
                         const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
                         const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                        if (p_last >= 0 && p_first != p_last + 1) {
+                        if (p_first == tail_start && p_last >= 0 && p_first != p_last + 1) {
                             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                         }
                     }
@@ -4300,6 +4310,16 @@ void common_speculative_prompt_hint(common_speculative * spec, llama_seq_id seq_
 
     for (auto & impl : spec->impls) {
         impl->prompt_hint(seq_id, pos_base, n_prompt_new);
+    }
+}
+
+void common_speculative_prompt_unhinted(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->prompt_unhinted(seq_id);
     }
 }
 

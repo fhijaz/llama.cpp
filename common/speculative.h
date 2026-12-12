@@ -101,6 +101,9 @@ void common_speculative_prepare(common_speculative * spec, const common_batch & 
 // work safely (see draft-mtp's --mtp-prefill-tail handling)
 void common_speculative_prompt_hint(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_base, int32_t n_prompt_new);
 
+// report a turn with no prompt hint, so implementations drop earlier turn state
+void common_speculative_prompt_unhinted(common_speculative * spec, llama_seq_id seq_id);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
