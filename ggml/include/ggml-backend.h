@@ -326,6 +326,7 @@ extern "C" {
     */
 
     typedef struct ggml_backend_sched * ggml_backend_sched_t;
+    typedef struct ggml_backend_sched_plan * ggml_backend_sched_plan_t;
 
     // Evaluation callback for each node in the graph (set with ggml_backend_sched_set_eval_callback)
     // when ask == true, the scheduler wants to know if the user wants to observe this node
@@ -396,6 +397,25 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+
+    // Split-plan snapshots (n_copies == 1 only). A plan owns everything split/optimize
+    // produced for one graph: the scheduler context (copies, deps, scratch), splits and
+    // their inputs, the tensor hash with backend assignments, the graph copy and the
+    // node/leaf backend ids. It does not own compute buffers: tensors keep their bindings
+    // into the scheduler's single shared galloc buffer set, so installing a captured plan
+    // allocates nothing and uses no extra device memory. A plan is only valid while
+    // ggml_backend_sched_buffer_epoch() still equals the epoch at capture, and only for
+    // the graph it was captured from (the caller validates the graph itself).
+    //
+    // Usage: install a fresh plan, reset + build + alloc the graph as usual, then trim.
+    // Later, installing the plan again makes the graph computable with no reset, split,
+    // optimize or allocation. Installing NULL restores the scheduler's stock plan.
+    GGML_API uint64_t                     ggml_backend_sched_buffer_epoch(ggml_backend_sched_t sched);
+    GGML_API ggml_backend_sched_plan_t    ggml_backend_sched_plan_new(ggml_backend_sched_t sched); // NULL if n_copies > 1
+    GGML_API void                         ggml_backend_sched_plan_install(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API void                         ggml_backend_sched_plan_trim(ggml_backend_sched_t sched); // right-size the installed plan to what the split used
+    GGML_API void                         ggml_backend_sched_plan_free(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API size_t                       ggml_backend_sched_plan_host_bytes(ggml_backend_sched_t sched); // retained host bytes of the installed plan
 
     //
     // Meta backend

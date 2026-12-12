@@ -293,6 +293,9 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // drop every cached plan (except keep, when given) and install the stock plan
+    void graph_plan_cache_clear(int keep = -1);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -463,6 +466,23 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // target decode plan cache, one entry per token count 1..8 (see process_ubatch).
+    // env: LLAMA_GRAPH_PLAN_CACHE (default 1; 0 is the stock gf_res_prev path),
+    //      LLAMA_GRAPH_PLAN_CACHE_DEBUG (per-ubatch counter line)
+    struct gf_res_cache_entry {
+        llm_graph_result_ptr        res;
+        ggml_backend_sched_plan_t   plan  = nullptr;
+        uint64_t                    epoch = 0; // buffer epoch at capture
+        bool                        valid = false;
+    };
+    std::array<gf_res_cache_entry, 8> gf_res_cache;
+    int  gf_res_cache_active  = -1; // installed entry, -1 = stock plan
+    bool graph_plan_cache       = true;
+    bool graph_plan_cache_debug = false;
+    int64_t n_plan_hits          = 0;
+    int64_t n_plan_misses        = 0;
+    int64_t n_plan_invalidations = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

@@ -746,6 +746,15 @@ public:
                               ubatch, new_pool_pos, &kpool_cache, pool_range);
     }
 
+    // another plan computed into the shared buffers: the pool table staging may have
+    // been overwritten, so the next fill rewrites it in full (capacity is kept)
+    void invalidate_input_cache() override {
+        kpool_cache.mem    = nullptr;
+        kpool_cache.pcell  = nullptr;
+        kpool_cache.pidx   = nullptr;
+        kpool_cache.n_pool = -1;
+    }
+
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
 

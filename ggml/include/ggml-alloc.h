@@ -73,6 +73,12 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// monotonic epoch of the physical buffers: bumped whenever a vbuffer is freed, grown,
+// replaced or newly allocated (including a no_alloc reserve freeing buffers). Buffers
+// never shrink, so tensor bindings captured at one epoch stay valid exactly while the
+// epoch is unchanged; a different epoch means they may dangle and must be discarded.
+GGML_API uint64_t ggml_gallocr_buffer_epoch(ggml_gallocr_t galloc);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

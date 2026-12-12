@@ -126,6 +126,11 @@ public:
         GGML_UNUSED(params);
         return false;
     }
+
+    // drop any incremental set_input state that assumes this graph's input staging
+    // buffers still hold what the last set_input wrote. Called when another graph may
+    // have computed into the same shared compute buffers since (graph plan cache).
+    virtual void invalidate_input_cache() {}
 protected:
     // env: LLAMA_GRAPH_INPUT_DEBUG
     int debug = 0;
@@ -1037,6 +1042,7 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    void invalidate_input_caches(); // see llm_graph_input_i::invalidate_input_cache
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it

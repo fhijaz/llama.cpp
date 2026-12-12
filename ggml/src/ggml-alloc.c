@@ -491,6 +491,8 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    uint64_t buffer_epoch; // see ggml_gallocr_buffer_epoch
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -537,6 +539,8 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc == NULL) {
         return;
     }
+
+    galloc->buffer_epoch++;
 
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers != NULL) {
@@ -928,6 +932,9 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            // the physical buffer is freed and replaced (or dropped): any tensor
+            // binding captured before this point may dangle
+            galloc->buffer_epoch++;
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
@@ -1109,6 +1116,11 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+uint64_t ggml_gallocr_buffer_epoch(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc);
+    return galloc->buffer_epoch;
 }
 
 // utils

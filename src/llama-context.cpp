@@ -437,6 +437,13 @@ llama_context::llama_context(
     }
 
     {
+        const char * LLAMA_GRAPH_PLAN_CACHE = getenv("LLAMA_GRAPH_PLAN_CACHE");
+        graph_plan_cache = LLAMA_GRAPH_PLAN_CACHE ? (atoi(LLAMA_GRAPH_PLAN_CACHE) != 0) : graph_plan_cache;
+        const char * LLAMA_GRAPH_PLAN_CACHE_DEBUG = getenv("LLAMA_GRAPH_PLAN_CACHE_DEBUG");
+        graph_plan_cache_debug = LLAMA_GRAPH_PLAN_CACHE_DEBUG && atoi(LLAMA_GRAPH_PLAN_CACHE_DEBUG) != 0;
+    }
+
+    {
         const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
         cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
 
@@ -675,6 +682,8 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    graph_plan_cache_clear();
+
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -830,6 +839,8 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    graph_plan_cache_clear();
+
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
@@ -860,6 +871,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    graph_plan_cache_clear();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1136,6 +1148,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        graph_plan_cache_clear();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1923,6 +1936,27 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::graph_plan_cache_clear(int keep) {
+    if (sched && keep < 0) {
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        gf_res_cache_active = -1;
+    }
+    for (int i = 0; i < (int) gf_res_cache.size(); ++i) {
+        if (i == keep) {
+            continue;
+        }
+        auto & entry = gf_res_cache[i];
+        n_plan_invalidations += entry.valid ? 1 : 0;
+        entry.valid = false;
+        if (entry.plan != nullptr && sched) {
+            GGML_ASSERT(i != gf_res_cache_active);
+            ggml_backend_sched_plan_free(sched.get(), entry.plan);
+        }
+        entry.plan = nullptr;
+        entry.res.reset();
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -1930,19 +1964,98 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
-    auto * gf  = res->get_gf();
+    // Target decode plan cache: one graph result + scheduler split plan per token count
+    // 1..8, all bound into the shared compute buffers (see ggml_backend_sched_plan_new).
+    // Draft contexts stay stock for now: a DFlash draft model and an MTP context are
+    // never cached, and neither is anything but plain causal single-sequence token
+    // decode with an output per token. The entry is still validated with the exact
+    // can_reuse() (allow_reuse + every input) and the buffer epoch on every hit, so
+    // embeddings, causal attention, layer-input skip, outputs, sequences, the padded
+    // KV bucket and the kpool shape all have to match what was captured.
+    const bool cacheable =
+        graph_plan_cache && !graph_reuse_disable && sched &&
+        ggml_backend_sched_get_n_copies(sched.get()) == 1 &&
+        gtype == LLM_GRAPH_TYPE_DEFAULT && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+        model.arch != LLM_ARCH_DFLASH && !cparams.training &&
+        ubatch.n_tokens >= 1 && ubatch.n_tokens <= gf_res_cache.size() &&
+        ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 && n_outputs == ubatch.n_tokens &&
+        !cparams.embeddings && cparams.causal_attn && !cparams.embeddings_layer_inp_skip &&
+        ubatch.token != nullptr && ubatch.embd == nullptr && !ubatch.is_mixed();
+
+    const int cache_idx = cacheable ? (int) ubatch.n_tokens - 1 : -1;
+    uint64_t epoch = 0;
+    llm_graph_result * res = nullptr;
+
+    if (cacheable) {
+        epoch = ggml_backend_sched_buffer_epoch(sched.get());
+        for (const auto & entry : gf_res_cache) {
+            if (entry.valid && entry.epoch != epoch) {
+                // a compute buffer was freed or grown: no captured binding can be trusted
+                graph_plan_cache_clear();
+                break;
+            }
+        }
+        auto & entry = gf_res_cache[cache_idx];
+        if (!entry.res) {
+            // stock result arena: no artificial node cap
+            entry.res = std::make_unique<llm_graph_result>(gf_res_prev[1]->get_max_nodes());
+        }
+        res = entry.res.get();
+    } else {
+        if (gf_res_cache_active >= 0) {
+            // stock work never runs in a cached plan
+            ggml_backend_sched_plan_install(sched.get(), nullptr);
+            gf_res_cache_active = -1;
+        }
+        res = get_gf_res_prev();
+    }
+    auto * gf = res->get_gf();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    if (cacheable && gf_res_cache[cache_idx].valid && gf_res_cache[cache_idx].epoch == epoch && res->can_reuse(gparams)) {
+        const bool switched = gf_res_cache_active != cache_idx;
+        ggml_backend_sched_plan_install(sched.get(), gf_res_cache[cache_idx].plan);
+        gf_res_cache_active = cache_idx;
+        gf_res_prev_active  = nullptr;
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        if (switched) {
+            // another plan computed into the shared buffers since this entry last ran
+            res->invalidate_input_caches();
+        }
+        n_plan_hits++;
+        n_reused++;
+        if (graph_plan_cache_debug) {
+            fprintf(stderr, "graph_plan_cache: hit=1 M=%u hits=%" PRId64 " misses=%" PRId64 " invalidations=%" PRId64 " epoch=%" PRIu64 " plan_bytes=%zu\n",
+                    ubatch.n_tokens, n_plan_hits, n_plan_misses, n_plan_invalidations, epoch,
+                    ggml_backend_sched_plan_host_bytes(sched.get()));
+        }
+    } else if (!cacheable && !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
         gf_res_prev_active = nullptr;
+
+        if (cacheable) {
+            // a fresh plan per capture, seeded from the installed graph; the old entry
+            // (another KV bucket, say) is freed once the new one is installed
+            auto & entry = gf_res_cache[cache_idx];
+            ggml_backend_sched_plan_t plan = ggml_backend_sched_plan_new(sched.get());
+            GGML_ASSERT(plan != nullptr);
+            ggml_backend_sched_plan_t old = entry.plan;
+            entry.plan  = plan;
+            entry.valid = false;
+            ggml_backend_sched_plan_install(sched.get(), plan);
+            gf_res_cache_active = cache_idx;
+            if (old != nullptr) {
+                ggml_backend_sched_plan_free(sched.get(), old);
+            }
+            n_plan_misses++;
+        }
+
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
@@ -1966,7 +2079,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        if (cacheable) {
+            auto & entry = gf_res_cache[cache_idx];
+            ggml_backend_sched_plan_trim(sched.get());
+            entry.epoch = ggml_backend_sched_buffer_epoch(sched.get());
+            entry.valid = true;
+            if (entry.epoch != epoch) {
+                // allocating this graph grew a buffer: the other entries may dangle
+                graph_plan_cache_clear(cache_idx);
+            }
+            if (graph_plan_cache_debug) {
+                fprintf(stderr, "graph_plan_cache: hit=0 M=%u hits=%" PRId64 " misses=%" PRId64 " invalidations=%" PRId64 " epoch=%" PRIu64 " plan_bytes=%zu\n",
+                        ubatch.n_tokens, n_plan_hits, n_plan_misses, n_plan_invalidations, entry.epoch,
+                        ggml_backend_sched_plan_host_bytes(sched.get()));
+            }
+        } else {
+            gf_res_prev_active = res;
+        }
     }
 
     // set the input data for the input tensors
@@ -3151,6 +3280,8 @@ ggml_cgraph * llama_context::graph_reserve(
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
+
+    graph_plan_cache_clear();
 
     ggml_backend_sched_reset(sched.get());
 
@@ -4484,6 +4615,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            graph_plan_cache_clear();
             res->reset();
 
             auto * gf = model.build_graph(gparams);
