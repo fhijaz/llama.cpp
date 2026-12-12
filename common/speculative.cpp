@@ -1134,19 +1134,22 @@ protected:
         bool declared = llama_model_meta_val_str(model_dft, "dflash.target.feature_source",
                 feature_source, sizeof(feature_source)) >= 0;
         auto source = LLAMA_LAYER_INPUT_DEFAULT;
+        const char * feature_key = "dflash.target.feature_source";
+        if (!declared) {
+            // [track6] gufo-org conversions use this key; presence alone
+            // decides, the value is validated below like the primary key
+            declared = llama_model_meta_val_str(model_dft, "dflash.target_feature",
+                    feature_source, sizeof(feature_source)) >= 0;
+            feature_key = "dflash.target_feature";
+        }
         if (declared) {
-            if (std::strcmp(feature_source, "attn_mix") == 0) {
+            if (std::strcmp(feature_source, "attn_mix") == 0 ||
+                    std::strcmp(feature_source, "hc_mixed") == 0) {
+                // attn_mix.cur is the Qwen4 hc_mixed tensor
                 source = LLAMA_LAYER_INPUT_ATTN_MIX;
             } else if (std::strcmp(feature_source, "mean") != 0) {
-                throw std::runtime_error(std::string("unsupported dflash.target.feature_source: ") + feature_source);
+                throw std::runtime_error(std::string("unsupported ") + feature_key + ": " + feature_source);
             }
-        } else if (llama_model_meta_val_str(model_dft, "dflash.target_feature",
-                feature_source, sizeof(feature_source)) >= 0 &&
-                std::strcmp(feature_source, "hc_mixed") == 0) {
-            // [track6] gufo-org conversions declare the Qwen4 hyper-connection
-            // mix under this key/name; attn_mix.cur is that same hc_mixed tensor
-            source = LLAMA_LAYER_INPUT_ATTN_MIX;
-            declared = true;
         } else if (llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
             source = llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt));
         }
