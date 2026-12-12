@@ -1386,10 +1386,11 @@ public:
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
 
-            // an M-RoPE image pins all its rows to one position, so a windowed draft
-            // cache cannot free cells for it - skip it, the draft can jump over the gap
+            // An M-RoPE image pins all its rows to one position, so a windowed draft cache cannot free cells for it.
+            // Skip it and drop the draft sequence, because the memory module requires consecutive positions and the next text starts after a gap.
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                 continue;
             }
 
