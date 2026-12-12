@@ -1020,6 +1020,26 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // [track6] exact long-prefill tail for a plain all-SWA draft (standard SWA,
+    // every layer windowed, no hyper-connection bounded replay). A query at p1
+    // masks p0 when p1 - p0 >= n_swa, and draft queries only move forward from
+    // the prompt end, so injecting the last n_swa + block_size new prompt
+    // positions gives the draft exactly the KV the stock all-token injection
+    // would leave visible (the block margin covers anchor/rollback offsets and
+    // the context-feature rows some heads stash). Only server-hinted, text,
+    // contiguous, fully-in-plan prompt batches are trimmed; everything else
+    // (no hint, media, cached-prefix turns no longer than the tail, batches
+    // straddling the prompt end, generation/verify) keeps the stock path.
+    // Env LLAMA_DFLASH_SWA_TAIL=0 disables it for A/B.
+    int32_t swa_tail = 0;
+    struct dflash_turn_plan {
+        bool      active   = false;
+        llama_pos pos_base = 0; // absolute position of the first new prompt token
+        int32_t   n_new    = 0; // new prompt tokens this turn
+    };
+    std::vector<dflash_turn_plan> tail_plan; // [n_seq]
+    bool tail_taps_off = false; // this impl currently holds target layer-input materialization off
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1097,8 +1117,20 @@ protected:
             }
         }
 
-        char feature_source[32];
-        const bool declared = llama_model_meta_val_str(model_dft, "dflash.target.feature_source",
+        tail_plan.assign(n_seq, {});
+        {
+            const char * env = getenv("LLAMA_DFLASH_SWA_TAIL");
+            if (swa_bound == 0 && n_swa_dft > 1 &&
+                    llama_model_n_layer_swa(model_dft) == llama_model_n_layer(model_dft) &&
+                    (env == nullptr || atoi(env) != 0)) {
+                swa_tail = n_swa_dft + block_size;
+                LOG_INF("%s: DFlash all-SWA prefill tail = %d (n_swa=%d + block=%d)\n",
+                        __func__, swa_tail, n_swa_dft, block_size);
+            }
+        }
+
+        char feature_source[32] = {};
+        bool declared = llama_model_meta_val_str(model_dft, "dflash.target.feature_source",
                 feature_source, sizeof(feature_source)) >= 0;
         auto source = LLAMA_LAYER_INPUT_DEFAULT;
         if (declared) {
@@ -1107,6 +1139,13 @@ protected:
             } else if (std::strcmp(feature_source, "mean") != 0) {
                 throw std::runtime_error(std::string("unsupported dflash.target.feature_source: ") + feature_source);
             }
+        } else if (llama_model_meta_val_str(model_dft, "dflash.target_feature",
+                feature_source, sizeof(feature_source)) >= 0 &&
+                std::strcmp(feature_source, "hc_mixed") == 0) {
+            // [track6] gufo-org conversions declare the Qwen4 hyper-connection
+            // mix under this key/name; attn_mix.cur is that same hc_mixed tensor
+            source = LLAMA_LAYER_INPUT_ATTN_MIX;
+            declared = true;
         } else if (llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
             source = llama_model_dflash2_default_layer_input(llama_get_model(ctx_tgt));
         }
@@ -1173,6 +1212,38 @@ protected:
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 
+    // [track6] rows to skip at the front of one seq's contiguous batch range,
+    // or -1 when the range is not a classifiable hinted prompt range
+    int32_t tail_skip_rows(llama_seq_id seq_id, const common_batch & batch_in, int32_t beg, int32_t end) const {
+        if (swa_tail <= 0 || !batch_in.has_token() || seq_id < 0 || seq_id >= (llama_seq_id) tail_plan.size()) {
+            return -1;
+        }
+        const auto & plan = tail_plan[seq_id];
+        if (!plan.active || plan.n_new <= swa_tail || beg < 0 || end < beg) {
+            return -1;
+        }
+        const llama_pos p_beg = batch_in.tokens[beg].pos[0];
+        const llama_pos p_end = batch_in.tokens[end].pos[0];
+        if (p_end - p_beg != end - beg) {
+            return -1; // non-contiguous (M-RoPE, gaps): stock
+        }
+        if (p_beg < plan.pos_base || p_end >= plan.pos_base + plan.n_new) {
+            return -1; // outside or straddling the hinted prompt: stock
+        }
+        const llama_pos tail_start = plan.pos_base + plan.n_new - swa_tail;
+        if (p_end < tail_start) {
+            return end - beg + 1; // pure front
+        }
+        return p_beg < tail_start ? (int32_t) (tail_start - p_beg) : 0;
+    }
+
+    void tail_restore_taps() {
+        if (tail_taps_off) {
+            llama_set_embeddings_layer_inp_skip(params.ctx_tgt, false);
+            tail_taps_off = false;
+        }
+    }
+
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
@@ -1193,6 +1264,7 @@ public:
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        tail_restore_taps();
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -1210,7 +1282,57 @@ public:
         }
     }
 
+    // [track6] server per-turn hint; a fresh hint supersedes an aborted turn
+    void prompt_hint(llama_seq_id seq_id, llama_pos pos_base, int32_t n_prompt_new) override {
+        tail_restore_taps();
+        if (swa_tail <= 0 || seq_id < 0 || seq_id >= (llama_seq_id) tail_plan.size()) {
+            return;
+        }
+        tail_plan[seq_id] = { n_prompt_new > 0, pos_base, n_prompt_new };
+    }
+
+    // [track6] turn target layer-input materialization off iff every sequence
+    // in the batch is pure front (its taps will never be read); process()
+    // decode itself clears the one-shot flag on every return path
+    void prepare(const common_batch & batch_in) override {
+        if (swa_tail <= 0 || batch_in.size() <= 0) {
+            return;
+        }
+        std::vector<int32_t> beg(n_seq, -1), end(n_seq, -1);
+        for (int32_t k = 0; k < batch_in.size(); ++k) {
+            const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
+            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+                tail_restore_taps();
+                return;
+            }
+            end[seq_id] = k;
+            if (beg[seq_id] < 0) {
+                beg[seq_id] = k;
+            }
+        }
+        bool front_only = true;
+        bool any = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (beg[seq_id] < 0) {
+                continue;
+            }
+            any = true;
+            if (tail_skip_rows(seq_id, batch_in, beg[seq_id], end[seq_id]) != end[seq_id] - beg[seq_id] + 1) {
+                front_only = false;
+                break;
+            }
+        }
+        if (any && front_only) {
+            // decode consumes the one-shot flag, so reassert it for every batch
+            llama_set_embeddings_layer_inp_skip(params.ctx_tgt, true);
+            tail_taps_off = true;
+        } else {
+            tail_restore_taps();
+        }
+    }
+
     bool process(const common_batch & batch_in) override {
+        tail_restore_taps();
         if (batch_in.size() <= 0) {
             return true;
         }
@@ -1260,6 +1382,16 @@ public:
             }
 
             int32_t start_offset = 0;
+            {
+                const int32_t skip = tail_skip_rows(seq_id, batch_in, i_batch_beg[seq_id], i_batch_end[seq_id]);
+                if (skip > 0) {
+                    // exact all-SWA tail: positions before the tail are masked
+                    // for every query at or after the prompt end. Absolute
+                    // positions are kept, so RoPE and cache cells match stock;
+                    // stale cells outside the window stay masked as in stock.
+                    start_offset = skip;
+                }
+            }
             if (swa_bound > 0) {
                 const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
                 start_offset = n_rows;
@@ -1731,6 +1863,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
+
+            // [track6] all blocks share one decode: a configured block that
+            // does not fit in the draft context (per-request n_max can be
+            // smaller near the context end) would fail every sequence's draft
+            if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                continue;
+            }
+
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {

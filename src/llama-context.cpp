@@ -27,6 +27,29 @@
 // llama_context
 //
 
+// [track6] a plain-backbone DFlash draft never decodes more than one
+// block_size token block per sequence (n_max is clamped to the block); its
+// only ubatch-sized graph is the target-feature injection. Reserving the
+// token graph at n_ubatch therefore preallocates e.g. a 970 MiB F32
+// full-vocab logits tensor at ubatch 1024 for an 8-token block. Cap the
+// token reserve to block_size*n_seqs and reserve the injection graph
+// separately at n_ubatch (buffers only grow, so the result is the max).
+// DSV4/Mistral backbones keep the stock reserve. LLAMA_DFLASH_RESERVE_CAP=0
+// disables this for A/B. Reserve is preallocation only: an unexpected
+// larger graph still reallocates the scheduler, it does not fail.
+static bool llama_dflash_reserve_cap(const llama_model & model) {
+    const char * env = getenv("LLAMA_DFLASH_RESERVE_CAP");
+    return model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 0 &&
+           model.hparams.dsv4_hc_mult == 0 && model.hparams.n_lora_kv == 0 &&
+           (env == nullptr || atoi(env) != 0);
+}
+
+static uint32_t llama_dflash_token_reserve(const llama_model & model, uint32_t n_tokens, uint32_t n_seqs) {
+    return llama_dflash_reserve_cap(model)
+            ? std::min(n_tokens, model.hparams.dflash_block_size * n_seqs)
+            : n_tokens;
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
@@ -225,6 +248,7 @@ llama_context::llama_context(
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, LLAMA_LAYER_INPUT_NONE);
     cparams.embeddings_layer_inp_dev = false;
+    cparams.embeddings_layer_inp_skip = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
@@ -877,11 +901,16 @@ void llama_context::sched_reserve() {
     int n_inputs_tg        = -1;
     int n_input_tensors_tg = -1;
 
-    const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+    const uint32_t n_tokens_pp  = llama_dflash_token_reserve(model, n_tokens, n_seqs);
+    const uint32_t n_outputs_pp = std::min(n_tokens_pp, cparams.n_outputs_max);
+    if (n_tokens_pp != n_tokens) {
+        LLAMA_LOG_INFO("%s: DFlash token graph reserve capped to %u tokens (injection reserved separately at %u)\n",
+                __func__, n_tokens_pp, n_tokens);
+    }
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+        auto * gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(),
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
@@ -892,7 +921,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -935,14 +964,30 @@ void llama_context::sched_reserve() {
                 // [TAG_RESERVE_DIAG_DECAY]
                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens_pp, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
                 break;
             default:
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
+                gf = graph_reserve(n_tokens_pp, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
         };
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
+        }
+    }
+
+    // [track6] DFlash injection graph at the full ubatch, one sequence per
+    // chunk as in common_speculative process()
+    if (llama_dflash_reserve_cap(model)) {
+        std::vector<size_t> sizes_inject(backend_buf_exp_size.size(), 0);
+        auto * gf = graph_reserve(n_tokens, 1, 1, mctx.get(), model.no_alloc(),
+                model.no_alloc() ? sizes_inject.data() : nullptr, /*embd =*/ true);
+        if (!gf) {
+            throw std::runtime_error("failed to allocate compute injection buffers");
+        }
+        if (model.no_alloc()) {
+            for (size_t i = 0; i < backend_buf_exp_size.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_inject[i]);
+            }
         }
     }
 
@@ -1105,7 +1150,7 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = llama_dflash_token_reserve(model, std::min(cparams.n_ctx, cparams.n_ubatch), n_seqs);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
@@ -2199,6 +2244,14 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // [track6] layer-input skipping is one-shot: clear it on every return
+    // path, including invalid batches, cache-slot retries, and compute
+    // errors, so it cannot leak into a later media or generation decode
+    struct layer_inp_skip_guard {
+        bool & skip;
+        ~layer_inp_skip_guard() { skip = false; }
+    } layer_inp_skip_guard{ cparams.embeddings_layer_inp_skip };
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2864,7 +2917,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
     bool extracted = false;
-    if (cparams.embeddings_layer_inp_dev) {
+    if (cparams.embeddings_layer_inp_dev || cparams.embeddings_layer_inp_skip) {
         return extracted;
     }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
@@ -3080,7 +3133,7 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool embd) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3105,6 +3158,14 @@ ggml_cgraph * llama_context::graph_reserve(
 
     llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+
+    if (embd) {
+        // dummy embedding rows: graph construction only needs the shape,
+        // reserve never sets inputs or computes
+        ubatch.data->embd.assign(1, 0.0f);
+        ubatch.token = nullptr;
+        ubatch.embd  = ubatch.data->embd.data();
+    }
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
@@ -4841,6 +4902,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
+}
+
+void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool value) {
+    ctx->set_embeddings_layer_inp_skip(value);
 }
 
 bool llama_supports_embd_row(const llama_context * ctx) {

@@ -47,6 +47,11 @@ LLAMA_API llama_layer_input llama_model_dflash2_default_layer_input(const llama_
 // Enable the chosen source at each target layer requested by the draft.
 LLAMA_API void llama_set_dflash_layer_inputs(llama_context * ctx, const llama_model * draft, llama_layer_input source);
 
+// [track6] Skip layer-input materialization (device set_rows / host copies) for the next decode only.
+// Cheap per-batch flag: it is part of the graph reuse key and never reserves or reallocates.
+// Decode clears it on every return path, so it cannot leak into a later batch.
+LLAMA_API void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool value);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,

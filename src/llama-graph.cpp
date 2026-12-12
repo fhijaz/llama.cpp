@@ -1685,7 +1685,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
-        for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
+        for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev && !params.cparams.embeddings_layer_inp_skip; ++il) {
             if (embeddings_layer_inp[il] != LLAMA_LAYER_INPUT_NONE) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
@@ -4719,7 +4719,7 @@ void llm_graph_context::build_logits() const {
 }
 
 void llm_graph_context::build_layer_inp_dev() const {
-    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
+    if (!cparams.embeddings_layer_inp_dev || cparams.embeddings_layer_inp_skip || layer_inp_dev == nullptr) {
         return;
     }
 

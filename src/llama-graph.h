@@ -993,6 +993,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             cparams.qsa_compact             == other.cparams.qsa_compact             &&
+            cparams.embeddings_layer_inp_skip == other.cparams.embeddings_layer_inp_skip &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
