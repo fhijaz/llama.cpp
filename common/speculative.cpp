@@ -1387,9 +1387,22 @@ public:
                 if (skip > 0) {
                     // exact all-SWA tail: positions before the tail are masked
                     // for every query at or after the prompt end. Absolute
-                    // positions are kept, so RoPE and cache cells match stock;
-                    // stale cells outside the window stay masked as in stock.
+                    // positions are kept, so RoPE and cache cells match stock.
                     start_offset = skip;
+                    if (start_offset < n_rows) {
+                        // [track6] a cached-prefix turn longer than the tail leaves a
+                        // position gap between the draft KV and the tail, which the
+                        // memory module rejects (positions must be consecutive).
+                        // The old cells are all outside the window of every query at
+                        // or after the prompt end, so drop the sequence, as the
+                        // swa_bound path below does. Found by the Stage 6.4 W2
+                        // continuation (draft pos_max 384950, tail start 393081).
+                        const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                        const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                        if (p_last >= 0 && p_first != p_last + 1) {
+                            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        }
+                    }
                 }
             }
             if (swa_bound > 0) {
