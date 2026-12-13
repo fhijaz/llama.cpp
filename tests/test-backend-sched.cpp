@@ -1387,11 +1387,12 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
 }
 
 // Split-plan snapshots share one galloc. Its offset plan holds the assignments
-// of whichever plan reserved or allocated last, and installing a captured plan
-// (a cache hit) does not allocate, so a plan's prev_* ids must never be trusted
-// against another plan's galloc assignments. These cases keep the graph-copy
-// node count identical and flip the split backends, which is exactly the shape
-// that used to skip the reserve and bind tensors into the wrong buffers.
+// of the last successful reserve, whichever plan was installed for it, and
+// installing a captured plan (a cache hit) does not allocate, so allocation
+// must compare against the scheduler-owned galloc tracking, never against a
+// plan's own previous graph. These cases keep the graph-copy node count
+// identical and flip the split backends, which is exactly the shape that used
+// to skip the reserve and bind tensors into the wrong buffers.
 struct plan_reallocs {
     int  n            = 0;
     int  n_nodes      = -1;
@@ -1459,10 +1460,8 @@ static bool run_plan_graph(ggml_backend_sched_t sched, plan_graph & g, float bas
     return true;
 }
 
-// like llama_context, reserve a worst-case graph first: otherwise a larger
-// miss grows the shared buffers, moves the epoch, and captured bindings dangle
-static bool reserve_plan_worst(ggml_backend_sched_t sched, ggml_backend_t backend_a, ggml_backend_t backend_z) {
-    plan_graph g = make_plan_graph(16384);
+static bool reserve_plan_graph(ggml_backend_sched_t sched, int64_t n, ggml_backend_t backend_a, ggml_backend_t backend_z) {
+    plan_graph g = make_plan_graph(n);
     ggml_backend_sched_reset(sched);
     ggml_backend_sched_set_tensor_backend(sched, g.x, backend_a);
     ggml_backend_sched_set_tensor_backend(sched, g.a, backend_a);
@@ -1470,12 +1469,18 @@ static bool reserve_plan_worst(ggml_backend_sched_t sched, ggml_backend_t backen
     return ggml_backend_sched_reserve(sched, g.gf);
 }
 
+// like llama_context, reserve a worst-case graph first: otherwise a larger
+// miss grows the shared buffers, moves the epoch, and captured bindings dangle
+static bool reserve_plan_worst(ggml_backend_sched_t sched, ggml_backend_t backend_a, ggml_backend_t backend_z) {
+    return reserve_plan_graph(sched, 16384, backend_a, backend_z);
+}
+
 static bool plan_buffer_is(ggml_backend_sched_t sched, ggml_tensor * t, ggml_backend_t backend) {
     return t->buffer != nullptr &&
            ggml_backend_buffer_get_type(t->buffer) == ggml_backend_sched_get_buffer_type(sched, backend);
 }
 
-static test_result test_plan_cache_galloc_owner(ggml_backend_t gpu, ggml_backend_t cpu) {
+static test_result test_plan_cache_galloc_assignments(ggml_backend_t gpu, ggml_backend_t cpu) {
     {
         plan_graph probe = make_plan_graph(64);
         if (!backend_supports_op(gpu, probe.a) || !backend_supports_op(cpu, probe.a)) {
@@ -1484,8 +1489,9 @@ static test_result test_plan_cache_galloc_owner(ggml_backend_t gpu, ggml_backend
     }
 
     // stock -> plan A -> stock, identical node count, split backends flipped.
-    // The second stock graph matches the stock plan's own prev_* ids exactly,
-    // while the galloc holds plan A's assignments: it must reserve again.
+    // The second stock graph matches the stock plan's own previous graph
+    // exactly, while the galloc holds plan A's assignments: it must reserve
+    // again.
     {
         auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
         if (ggml_backend_sched_get_buffer_type(sched.get(), gpu) == ggml_backend_sched_get_buffer_type(sched.get(), cpu)) {
@@ -1539,7 +1545,8 @@ static test_result test_plan_cache_galloc_owner(ggml_backend_t gpu, ggml_backend
 
     // plan_7 -> plan_3 hit -> plan_5 miss. The hit installs plan_3 without
     // allocating, so the galloc still holds plan_7's flipped assignments and
-    // its larger sizes; the fresh plan_5 must not inherit plan_3's prev_* trust.
+    // its larger sizes; the fresh plan_5 must compare against those, not
+    // against the installed plan.
     {
         auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
         plan_reallocs r;
@@ -1679,6 +1686,156 @@ static test_result test_plan_cache_galloc_owner(ggml_backend_t gpu, ggml_backend
     return TEST_OK;
 }
 
+// A fresh plan with the same graph-copy counts and backend assignments as
+// the reserved graph must bind inside the shared galloc offset plan, not
+// reserve again: reserving a smaller decode plan would discard the startup
+// worst-case reserve, and the next stock prefill would then reallocate on
+// every ubatch as its KV-dependent tensors grow. The realloc callback fires
+// exactly when alloc_splits is about to call ggml_gallocr_reserve_n, so its
+// count is the reserve count of the allocation path; sched_reserve itself
+// does not fire it.
+static test_result test_plan_cache_preserves_worst_reserve(ggml_backend_t gpu, ggml_backend_t cpu) {
+    {
+        plan_graph probe = make_plan_graph(64);
+        if (!backend_supports_op(gpu, probe.a) || !backend_supports_op(cpu, probe.a)) {
+            return skip("SCALE is not supported on both backends");
+        }
+    }
+
+    // worst reserve -> fresh smaller plan, same counts and assignments ->
+    // stock worst-size graph again: zero allocation-path reserves throughout,
+    // one buffer epoch, exact results. If the smaller plan had reserved, the
+    // worst-size graph would not fit its offsets and would reserve again.
+    {
+        auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
+        if (ggml_backend_sched_get_buffer_type(sched.get(), gpu) == ggml_backend_sched_get_buffer_type(sched.get(), cpu)) {
+            return skip("both backends share one buffer type");
+        }
+        plan_reallocs r;
+        ggml_backend_sched_set_realloc_callback(sched.get(), plan_realloc_callback, &r);
+
+        if (!reserve_plan_worst(sched.get(), gpu, cpu)) {
+            return fail("worst-case reserve failed");
+        }
+        const uint64_t epoch  = ggml_backend_sched_buffer_epoch(sched.get());
+        const int      splits = ggml_backend_sched_get_n_splits(sched.get());
+        if (r.n != 0) {
+            return fail("sched_reserve fired the realloc callback %d times", r.n);
+        }
+
+        ggml_backend_sched_plan_t plan = ggml_backend_sched_plan_new(sched.get());
+        if (plan == nullptr) {
+            return fail("plan_new returned NULL at n_copies == 1");
+        }
+        ggml_backend_sched_plan_install(sched.get(), plan);
+        plan_graph small = make_plan_graph(1024); // same graph-copy counts, smaller tensors
+        if (!alloc_plan_graph(sched.get(), small, gpu, cpu)) {
+            return fail("smaller plan alloc failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        if (r.n != 0 || ggml_backend_sched_buffer_epoch(sched.get()) != epoch ||
+                ggml_backend_sched_get_n_splits(sched.get()) != splits ||
+                !plan_buffer_is(sched.get(), small.a, gpu) || !plan_buffer_is(sched.get(), small.z, cpu) ||
+                !run_plan_graph(sched.get(), small, 1.0f)) {
+            return fail("smaller plan reserved again or computed wrong: reallocs %d, epoch %llu/%llu, splits %d/%d",
+                    r.n, (unsigned long long) ggml_backend_sched_buffer_epoch(sched.get()),
+                    (unsigned long long) epoch, ggml_backend_sched_get_n_splits(sched.get()), splits);
+        }
+
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        plan_graph large = make_plan_graph(16384); // the reserved worst case
+        if (!alloc_plan_graph(sched.get(), large, gpu, cpu)) {
+            return fail("stock worst-size alloc failed");
+        }
+        if (r.n != 0 || ggml_backend_sched_buffer_epoch(sched.get()) != epoch ||
+                !plan_buffer_is(sched.get(), large.a, gpu) || !plan_buffer_is(sched.get(), large.z, cpu) ||
+                !run_plan_graph(sched.get(), large, 2.0f)) {
+            return fail("worst-case reserve was not preserved: reallocs %d, ids_changed %d, epoch %llu/%llu",
+                    r.n, (int) r.ids_changed, (unsigned long long) ggml_backend_sched_buffer_epoch(sched.get()),
+                    (unsigned long long) epoch);
+        }
+
+        // and the captured plan still hits into the same buffers
+        ggml_backend_sched_plan_install(sched.get(), plan);
+        if (r.n != 0 || !run_plan_graph(sched.get(), small, 3.0f)) {
+            return fail("smaller plan hit after stock worst-size graph computed wrong");
+        }
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        ggml_backend_sched_plan_free(sched.get(), plan);
+    }
+
+    // the alloc_splits fallback reserve is tracked too: a graph that does not
+    // fit the reserve reserves once with unchanged assignments, and smaller
+    // and worst-size graphs then bind inside that offset plan.
+    {
+        auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
+        plan_reallocs r;
+        ggml_backend_sched_set_realloc_callback(sched.get(), plan_realloc_callback, &r);
+
+        if (!reserve_plan_graph(sched.get(), 1024, gpu, cpu)) {
+            return fail("small reserve failed");
+        }
+        plan_graph large = make_plan_graph(16384);
+        if (!alloc_plan_graph(sched.get(), large, gpu, cpu) || !run_plan_graph(sched.get(), large, 1.0f)) {
+            return fail("oversized stock graph failed");
+        }
+        if (r.n != 1 || r.ids_changed) {
+            return fail("oversized graph: reallocs %d, ids_changed %d, size_changed %d",
+                    r.n, (int) r.ids_changed, (int) r.size_changed);
+        }
+        const uint64_t epoch = ggml_backend_sched_buffer_epoch(sched.get());
+
+        ggml_backend_sched_plan_t plan = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), plan);
+        plan_graph small = make_plan_graph(512);
+        if (!alloc_plan_graph(sched.get(), small, gpu, cpu)) {
+            return fail("smaller plan alloc after fallback reserve failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        if (r.n != 1 || !run_plan_graph(sched.get(), small, 2.0f)) {
+            return fail("smaller plan reserved again after the fallback reserve: reallocs %d", r.n);
+        }
+
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        plan_graph large2 = make_plan_graph(16384);
+        if (!alloc_plan_graph(sched.get(), large2, gpu, cpu) || r.n != 1 ||
+                ggml_backend_sched_buffer_epoch(sched.get()) != epoch ||
+                !run_plan_graph(sched.get(), large2, 3.0f)) {
+            return fail("fallback reserve was not preserved: reallocs %d", r.n);
+        }
+        ggml_backend_sched_plan_free(sched.get(), plan);
+    }
+
+    // a no-alloc measure reserve overwrites the offset plan and may drop
+    // buffers, so it invalidates the tracking: the next allocation reserves
+    // with changed assignments instead of binding into the measured plan.
+    {
+        auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
+        plan_reallocs r;
+        ggml_backend_sched_set_realloc_callback(sched.get(), plan_realloc_callback, &r);
+
+        if (!reserve_plan_worst(sched.get(), gpu, cpu)) {
+            return fail("worst-case reserve failed");
+        }
+        plan_graph measure = make_plan_graph(16384);
+        size_t sizes[2] = { 0, 0 };
+        ggml_backend_sched_reserve_size(sched.get(), measure.gf, sizes);
+
+        plan_graph small = make_plan_graph(1024);
+        if (!alloc_plan_graph(sched.get(), small, gpu, cpu)) {
+            return fail("alloc after reserve_size failed");
+        }
+        if (r.n != 1 || !r.ids_changed ||
+                !plan_buffer_is(sched.get(), small.a, gpu) || !plan_buffer_is(sched.get(), small.z, cpu) ||
+                !run_plan_graph(sched.get(), small, 1.0f)) {
+            return fail("reserve_size left stale galloc tracking: reallocs %d, ids_changed %d",
+                    r.n, (int) r.ids_changed);
+        }
+    }
+
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1784,8 +1941,11 @@ int main(int argc, char ** argv) {
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
 
             if (!use_device_host_buft) {
-                case_begin("test_plan_cache_galloc_owner %-8s", name_backend);
-                case_end(test_plan_cache_galloc_owner(backend, cpu));
+                case_begin("test_plan_cache_galloc_assignments %-8s", name_backend);
+                case_end(test_plan_cache_galloc_assignments(backend, cpu));
+
+                case_begin("test_plan_cache_preserves_worst_reserve %-8s", name_backend);
+                case_end(test_plan_cache_preserves_worst_reserve(backend, cpu));
             }
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
