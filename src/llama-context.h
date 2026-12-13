@@ -467,7 +467,9 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // target decode plan cache, one entry per token count 1..8 (see process_ubatch).
+    // Architecture A plan cache (see process_ubatch): target decode uses one
+    // entry per token count 1..8; a plain DFlash draft uses entries 0..7 for
+    // feature injection by token count and entry 8 only for its token block.
     // env: LLAMA_GRAPH_PLAN_CACHE (default 1; 0 is the stock gf_res_prev path),
     //      LLAMA_GRAPH_PLAN_CACHE_DEBUG (per-ubatch counter line)
     struct gf_res_cache_entry {
@@ -476,7 +478,7 @@ private:
         uint64_t                    epoch = 0; // buffer epoch at capture
         bool                        valid = false;
     };
-    std::array<gf_res_cache_entry, 8> gf_res_cache;
+    std::array<gf_res_cache_entry, 9> gf_res_cache;
     int  gf_res_cache_active  = -1; // installed entry, -1 = stock plan
     bool graph_plan_cache       = true;
     bool graph_plan_cache_debug = false;

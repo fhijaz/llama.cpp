@@ -4,6 +4,7 @@
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
@@ -1964,25 +1965,51 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    // Target decode plan cache: one graph result + scheduler split plan per token count
-    // 1..8, all bound into the shared compute buffers (see ggml_backend_sched_plan_new).
-    // Draft contexts stay stock for now: a DFlash draft model and an MTP context are
-    // never cached, and neither is anything but plain causal single-sequence token
-    // decode with an output per token. The entry is still validated with the exact
-    // can_reuse() (allow_reuse + every input) and the buffer epoch on every hit, so
-    // embeddings, causal attention, layer-input skip, outputs, sequences, the padded
-    // KV bucket and the kpool shape all have to match what was captured.
-    const bool cacheable =
+    // Architecture A plan cache: graph results + scheduler split plans bound into
+    // the shared compute buffers (see ggml_backend_sched_plan_new). Target decode
+    // keeps one entry per token count 1..8. A plain-backbone DFlash/DFlash2 draft
+    // keeps feature injection in entries 0..7 by token count and its one token
+    // block in entry 8, so decode n_tokens=8 and injection n_tokens=8 can never
+    // collide or evict each other. DSpark, LiliCorr, DSV4/Mistral backbones, MTP,
+    // multi-sequence drafts and drafts with backend samplers stay stock: backend
+    // sampler objects can own input-tensor pointers for only one built graph.
+    // Every hit is still validated with the exact can_reuse() (allow_reuse + every
+    // input) and the buffer epoch, so token/embd/embd_row form, embeddings, causal
+    // attention, layer-input source and skip, outputs, sequences, padded KV/SWA
+    // shapes and the target kpool shape all have to match what was captured.
+    const bool cache_common =
         graph_plan_cache && !graph_reuse_disable && sched &&
         ggml_backend_sched_get_n_copies(sched.get()) == 1 &&
         gtype == LLM_GRAPH_TYPE_DEFAULT && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
-        model.arch != LLM_ARCH_DFLASH && !cparams.training &&
-        ubatch.n_tokens >= 1 && ubatch.n_tokens <= gf_res_cache.size() &&
-        ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 && n_outputs == ubatch.n_tokens &&
-        !cparams.embeddings && cparams.causal_attn && !cparams.embeddings_layer_inp_skip &&
-        ubatch.token != nullptr && ubatch.embd == nullptr && !ubatch.is_mixed();
+        !cparams.training && !cparams.embeddings &&
+        ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 && !ubatch.is_mixed();
+    const bool cache_target =
+        model.arch != LLM_ARCH_DFLASH &&
+        ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8 && n_outputs == ubatch.n_tokens &&
+        cparams.causal_attn && !cparams.embeddings_layer_inp_skip &&
+        ubatch.token != nullptr && ubatch.embd == nullptr;
+    const llama_dflash_variant dflash_variant = model.arch == LLM_ARCH_DFLASH
+        ? llama_model_dflash_variant(&model) : LLAMA_DFLASH_VARIANT_NONE;
+    const bool cache_dflash =
+        model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_block_size > 0 &&
+        model.hparams.dsv4_hc_mult == 0 && model.hparams.n_lora_kv == 0 &&
+        (dflash_variant == LLAMA_DFLASH_VARIANT_DFLASH ||
+         dflash_variant == LLAMA_DFLASH_VARIANT_DFLASH2) &&
+        cparams.n_seq_max == 1 && sampling.samplers.empty() && ubatch.embd_state == nullptr;
+    const bool cache_draft_inject =
+        cache_dflash && ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8 &&
+        ubatch.token == nullptr && (ubatch.embd != nullptr) != (ubatch.embd_row != nullptr);
+    const bool cache_draft_decode =
+        cache_dflash && ubatch.n_tokens >= 1 &&
+        ubatch.n_tokens <= model.hparams.dflash_block_size &&
+        ubatch.token != nullptr && ubatch.embd == nullptr && ubatch.embd_row == nullptr;
+    const bool cacheable = cache_common && (cache_target || cache_draft_inject || cache_draft_decode);
 
-    const int cache_idx = cacheable ? (int) ubatch.n_tokens - 1 : -1;
+    const int cache_idx = !cacheable ? -1 : cache_draft_decode ? 8 : (int) ubatch.n_tokens - 1;
+    const char * cache_ctx  = cache_draft_inject || cache_draft_decode ? "draft" : "target";
+    const char * cache_kind = cache_draft_inject ? "inject" : "decode";
+    const char * cache_reason = "cold";
+    bool cache_epoch_cleared = false;
     uint64_t epoch = 0;
     llm_graph_result * res = nullptr;
 
@@ -1992,6 +2019,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (entry.valid && entry.epoch != epoch) {
                 // a compute buffer was freed or grown: no captured binding can be trusted
                 graph_plan_cache_clear();
+                cache_epoch_cleared = true;
                 break;
             }
         }
@@ -2015,7 +2043,44 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (cacheable && gf_res_cache[cache_idx].valid && gf_res_cache[cache_idx].epoch == epoch && res->can_reuse(gparams)) {
+    bool cache_hit = false;
+    if (cacheable) {
+        const auto & entry = gf_res_cache[cache_idx];
+        if (!entry.valid) {
+            cache_reason = cache_epoch_cleared ? "epoch" : "cold";
+        } else if (entry.epoch != epoch) {
+            cache_reason = "epoch";
+        } else if (!res->can_reuse(gparams)) {
+            cache_reason = "reuse";
+        } else {
+            cache_reason = "hit";
+            cache_hit = true;
+        }
+    }
+    const auto graph_plan_cache_debug_line = [&](bool hit, uint64_t cur_epoch) {
+        if (!graph_plan_cache_debug) {
+            return;
+        }
+        uint32_t n_kv = 0, n_kv_rows = 0, n_kv_swa = 0, n_kv_rows_swa = 0;
+        if (const auto * kv = dynamic_cast<const llama_kv_cache_context *>(mctx)) {
+            n_kv = kv->get_n_kv();
+            n_kv_rows = kv->get_n_kv_rows();
+        } else if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa_context *>(mctx)) {
+            n_kv = iswa->get_base()->get_n_kv();
+            n_kv_rows = iswa->get_base()->get_n_kv_rows();
+            n_kv_swa = iswa->get_swa()->get_n_kv();
+            n_kv_rows_swa = iswa->get_swa()->get_n_kv_rows();
+        }
+        fprintf(stderr, "graph_plan_cache: hit=%d ctx=%s kind=%s slot=%d M=%u pos=%d outputs=%u embd_row=%d reason=%s hits=%" PRId64 " misses=%" PRId64 " invalidations=%" PRId64 " epoch=%" PRIu64 " n_kv=%u n_kv_rows=%u n_kv_swa=%u n_kv_rows_swa=%u plan_bytes=%zu result_bytes=%zu result_used=%zu\n",
+                hit, cache_ctx, cache_kind, cache_idx, ubatch.n_tokens,
+                ubatch.pos ? ubatch.pos[0] : -1, n_outputs, ubatch.embd_row != nullptr, cache_reason,
+                n_plan_hits, n_plan_misses, n_plan_invalidations, cur_epoch,
+                n_kv, n_kv_rows, n_kv_swa, n_kv_rows_swa,
+                ggml_backend_sched_plan_host_bytes(sched.get()),
+                ggml_get_mem_size(res->get_ctx()), ggml_used_mem(res->get_ctx()));
+    };
+
+    if (cache_hit) {
         const bool switched = gf_res_cache_active != cache_idx;
         ggml_backend_sched_plan_install(sched.get(), gf_res_cache[cache_idx].plan);
         gf_res_cache_active = cache_idx;
@@ -2027,11 +2092,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         n_plan_hits++;
         n_reused++;
-        if (graph_plan_cache_debug) {
-            fprintf(stderr, "graph_plan_cache: hit=1 M=%u hits=%" PRId64 " misses=%" PRId64 " invalidations=%" PRId64 " epoch=%" PRIu64 " plan_bytes=%zu\n",
-                    ubatch.n_tokens, n_plan_hits, n_plan_misses, n_plan_invalidations, epoch,
-                    ggml_backend_sched_plan_host_bytes(sched.get()));
-        }
+        graph_plan_cache_debug_line(true, epoch);
     } else if (!cacheable && !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -2097,11 +2158,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 // allocating this graph grew a buffer: the other entries may dangle
                 graph_plan_cache_clear(cache_idx);
             }
-            if (graph_plan_cache_debug) {
-                fprintf(stderr, "graph_plan_cache: hit=0 M=%u hits=%" PRId64 " misses=%" PRId64 " invalidations=%" PRId64 " epoch=%" PRIu64 " plan_bytes=%zu\n",
-                        ubatch.n_tokens, n_plan_hits, n_plan_misses, n_plan_invalidations, entry.epoch,
-                        ggml_backend_sched_plan_host_bytes(sched.get()));
-            }
+            graph_plan_cache_debug_line(false, entry.epoch);
         } else {
             gf_res_prev_active = res;
         }
