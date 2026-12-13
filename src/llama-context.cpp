@@ -1977,14 +1977,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // input) and the buffer epoch, so token/embd/embd_row form, embeddings, causal
     // attention, layer-input source and skip, outputs, sequences, padded KV/SWA
     // shapes and the target kpool shape all have to match what was captured.
+    // Sequence shape is not n_seqs == 1 for the draft: a unified ISWA draft
+    // takes split_simple first, which sets n_seqs = n_tokens with one unique
+    // sequence and equal_seqs false, so that check would cache only 1-token
+    // draft ubatches and never the token block. The draft therefore requires
+    // one unique sequence (and n_seq_max == 1 below); allow_reuse still
+    // exact-checks equal_seqs, n_seq_tokens, n_seqs and n_seqs_unq on a hit,
+    // so a different split of the same token count is a miss, not a hit.
+    // Target decode keeps the verified n_seqs == 1 shape.
     const bool cache_common =
         graph_plan_cache && !graph_reuse_disable && sched &&
         ggml_backend_sched_get_n_copies(sched.get()) == 1 &&
         gtype == LLM_GRAPH_TYPE_DEFAULT && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
         !cparams.training && !cparams.embeddings &&
-        ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 && !ubatch.is_mixed();
+        ubatch.n_seqs_unq == 1 && !ubatch.is_mixed();
     const bool cache_target =
-        model.arch != LLM_ARCH_DFLASH &&
+        model.arch != LLM_ARCH_DFLASH && ubatch.n_seqs == 1 &&
         ubatch.n_tokens >= 1 && ubatch.n_tokens <= 8 && n_outputs == ubatch.n_tokens &&
         cparams.causal_attn && !cparams.embeddings_layer_inp_skip &&
         ubatch.token != nullptr && ubatch.embd == nullptr;
@@ -2071,9 +2079,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             n_kv_swa = iswa->get_swa()->get_n_kv();
             n_kv_rows_swa = iswa->get_swa()->get_n_kv_rows();
         }
-        fprintf(stderr, "graph_plan_cache: hit=%d ctx=%s kind=%s slot=%d M=%u pos=%d outputs=%u embd_row=%d reason=%s hits=%" PRId64 " misses=%" PRId64 " invalidations=%" PRId64 " epoch=%" PRIu64 " n_kv=%u n_kv_rows=%u n_kv_swa=%u n_kv_rows_swa=%u plan_bytes=%zu result_bytes=%zu result_used=%zu\n",
+        fprintf(stderr, "graph_plan_cache: hit=%d ctx=%s kind=%s slot=%d M=%u pos=%d outputs=%u embd_row=%d seqs=%u seqs_unq=%u equal_seqs=%d reason=%s hits=%" PRId64 " misses=%" PRId64 " invalidations=%" PRId64 " epoch=%" PRIu64 " n_kv=%u n_kv_rows=%u n_kv_swa=%u n_kv_rows_swa=%u plan_bytes=%zu result_bytes=%zu result_used=%zu\n",
                 hit, cache_ctx, cache_kind, cache_idx, ubatch.n_tokens,
-                ubatch.pos ? ubatch.pos[0] : -1, n_outputs, ubatch.embd_row != nullptr, cache_reason,
+                ubatch.pos ? ubatch.pos[0] : -1, n_outputs, ubatch.embd_row != nullptr,
+                ubatch.n_seqs, ubatch.n_seqs_unq, ubatch.equal_seqs(), cache_reason,
                 n_plan_hits, n_plan_misses, n_plan_invalidations, cur_epoch,
                 n_kv, n_kv_rows, n_kv_swa, n_kv_rows_swa,
                 ggml_backend_sched_plan_host_bytes(sched.get()),
