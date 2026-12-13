@@ -40,6 +40,7 @@ struct ggml_metal {
 
     bool use_concurrency;
     bool use_graph_optimize;
+    bool use_cb_ramp;
 
     int debug_graph;
 
@@ -150,6 +151,13 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
 
         {
+            // [track8] geometric command-buffer ramp in the n_cb == 1 path;
+            // GGML_METAL_CB_RAMP=0 restores the legacy fixed 256-node chunks
+            const char * val = getenv("GGML_METAL_CB_RAMP");
+            res->use_cb_ramp = val == NULL || atoi(val) != 0;
+        }
+
+        {
             const char * val = getenv("GGML_METAL_GRAPH_DEBUG");
             res->debug_graph = val ? atoi(val) : 0;
         }
@@ -169,6 +177,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+        GGML_LOG_INFO("%s: use cb ramp        = %s\n", __func__, res->use_cb_ramp        ? "true" : "false");
 
         res->capture_compute = 0;
         res->capture_started = false;
@@ -629,7 +638,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
+            // [track8] geometric ramp instead of fixed 256-node chunks: the first
+            // chunk stays small so the GPU starts as early as before, then the
+            // chunks double (256, 512, 1024, 2048, rest) while encoding stays well
+            // ahead of the GPU. each command-buffer boundary costs a fixed GPU gap
+            // (about 0.046 ms measured on M1 Ultra decode), so a roughly 7000-node
+            // graph drops from about 27 command buffers to 5, a roughly 700-node
+            // graph to 2, and a graph of at most 256 nodes stays 1. boundaries still
+            // move to fusable-group ends and the concurrent-encoder memory-range
+            // checks already place the barriers a merged buffer needs, so the same
+            // fusions encode in the same order. the buffers live in cmd_bufs_ext, so
+            // no n_cb capacity is involved; every other n_cb keeps the path below.
+            // GGML_METAL_CB_RAMP=0 keeps the legacy fixed 256-node chunks
+            int n_nodes_chunk = 256;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
@@ -665,6 +686,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+
+                if (ctx->use_cb_ramp) {
+                    // 256, 512, 1024, 2048, then the rest of the graph in one buffer
+                    n_nodes_chunk = n_nodes_chunk >= 2048 ? gf->n_nodes : 2*n_nodes_chunk;
+                }
             }
 
             return GGML_STATUS_SUCCESS;
