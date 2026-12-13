@@ -29,6 +29,17 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// [track8] true only for the implementations whose draft() reads the full
+// draft-params prompt (the n-gram family). the model drafters (simple,
+// eagle3, mtp, dflash, dspark, dflash2, lilicorr) draft from pos0, id_last
+// and their own context state, so callers can leave the prompt empty for them
+// instead of copying the whole history every step. begin() still receives
+// the real prompt either way
+bool common_speculative_type_needs_prompt(enum common_speculative_type type);
+
+// true when any initialized implementation needs the draft-params prompt
+bool common_speculative_needs_prompt(const common_speculative * spec);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 

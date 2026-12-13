@@ -3103,6 +3103,48 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     return n_max;
 }
 
+bool common_speculative_type_needs_prompt(enum common_speculative_type type) {
+    // audited against every draft() in this file: only the n-gram
+    // implementations dereference the draft-params prompt (ngram-simple and
+    // ngram-map pass *dp.prompt to their draft helpers, ngram-mod and
+    // ngram-cache read *dparams.prompt). the model drafters never read it;
+    // the one other reader is a debug-log size in common_speculative_draft,
+    // which an empty prompt satisfies. keep this switch exhaustive
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+        case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            return true;
+        case COMMON_SPECULATIVE_TYPE_NONE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+        case COMMON_SPECULATIVE_TYPE_COUNT:
+            return false;
+    }
+    return false;
+}
+
+bool common_speculative_needs_prompt(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (common_speculative_type_needs_prompt(impl->type)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {
     const bool has_length = spec->synth_len != -1.0;
     const bool has_rates  = !spec->synth_rates.empty();

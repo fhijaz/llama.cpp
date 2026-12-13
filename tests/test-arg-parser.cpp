@@ -25,6 +25,27 @@ static void test(void) {
     };
 
     assert_output_limits(16, 2,  3, 8, 4);
+
+    // [track8] only the n-gram family reads the draft-params prompt
+    for (const auto type : { COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,
+                             COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,
+                             COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,
+                             COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
+                             COMMON_SPECULATIVE_TYPE_NGRAM_CACHE }) {
+        assert(common_speculative_type_needs_prompt(type));
+    }
+    for (const auto type : { COMMON_SPECULATIVE_TYPE_NONE,
+                             COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,
+                             COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,
+                             COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
+                             COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
+                             COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,
+                             COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,
+                             COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR,
+                             COMMON_SPECULATIVE_TYPE_COUNT }) {
+        assert(!common_speculative_type_needs_prompt(type));
+    }
+    assert(!common_speculative_needs_prompt(nullptr));
     assert_output_limits(16, 2, -1, 2, 1);
     assert_output_limits( 6, 2,  3, 6, 4);
     assert_output_limits( 2, 1,  3, 2, 2);

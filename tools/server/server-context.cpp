@@ -3909,7 +3909,15 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // [track8] only the n-gram implementations read the draft-params
+                        // prompt; copying the whole history every step cost about 0.8 ms
+                        // per step at 395K for DFlash2, which never dereferences it. the
+                        // pointer stays valid and empty when no implementation needs it
+                        if (common_speculative_needs_prompt(spec.get())) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        } else {
+                            slot.spec_prompt.clear();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
