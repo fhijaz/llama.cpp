@@ -1854,6 +1854,77 @@ public:
     }
 };
 
+// [track8] Cost-aware DFlash2 stopping. The draft block is already paid for when the
+// selector probabilities p1..pk are known, so the choice is how many of its tokens to
+// verify: k = argmax over 1..7 of E[tokens]/T(k+1, n_kv), with
+// E[tokens] = 1 + sum_j prod_{i<=j} p_i^gamma (the +1 is the target token a step
+// always yields). p_i is the selector softmax at its argmax over only the selector
+// top-k, which measured systematically overconfident against empirical acceptance
+// (pooled n=2006, mean p 0.7143 vs 0.6331); gamma 1.52 is that calibration
+// (mean(p^gamma) = empirical, solved 1.5203), not fit to any benchmark seed.
+//
+// T is the measured steady ms/step on this machine and model (Qwen4-35B-A3B
+// UD-Q8_K_XL + DFlash2 Q8, Metal, full n7 draft truncated to k after drafting,
+// greedy 512 after a same-shape warmup, 2026-12-13), rows k=1..7 (M=2..8) at
+// n_kv 1024 / 128000 / 395000. It is a table, not a fit, because M4->M5 is a real
+// step (+3.960 / +5.525 / +6.944 ms, then M5->M6 only +1.183 / +0.927 / +1.441 ms).
+// Interpolation is linear in n_kv between the anchors, clamped outside them; a
+// two-point 1K-395K line underpredicts the measured 128K row by 4.40-6.12%, which
+// is why 128K is an anchor. On other hardware or models the table is only a shape:
+// LLAMA_DFLASH2_EXPECTED_STOP=0 restores the static p_min break exactly.
+//
+// Exact semantics: expected stopping applies only to greedy DFlash2 drafting with
+// p_min > 0 and at most 7 draft tokens. p_min <= 0 means no confidence stopping was
+// asked for, so the full draft is kept, expected stop included. Probabilistic
+// drafting is untouched (p_i there is the argmax probability, not the sampled
+// token's). When it applies it replaces the p_min break: every selector probability
+// is read, at least one draft token is kept (k=0 is outside the calibrated M2..M8
+// table), and n_min still clears a too-short result afterwards. Verification is
+// unchanged, so this is lossless; it only changes verification width, and with it
+// the sampled trajectory at temp > 0. Stack only: no heap or VRAM per step.
+static bool dflash2_expected_stop() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_DFLASH2_EXPECTED_STOP");
+        return env == nullptr || atoi(env) != 0; // default 1
+    }();
+    return enabled;
+}
+
+static double dflash2_expected_gamma() {
+    static const double gamma = [] {
+        const char * env = getenv("LLAMA_DFLASH2_EXPECTED_GAMMA");
+        const double value = env ? atof(env) : 0.0;
+        return std::isfinite(value) && value > 0.0 ? value : 1.52;
+    }();
+    return gamma;
+}
+
+static size_t dflash2_expected_k(const float * p, size_t n, llama_pos n_kv) {
+    static const double t_ms[3][7] = {
+        { 30.3440, 33.7721, 36.4049, 40.3651, 41.5476, 44.9034, 48.4974 }, // n_kv 1024
+        { 34.0130, 37.8237, 40.0417, 45.5662, 46.4935, 50.1038, 53.9289 }, // n_kv 128000
+        { 35.2710, 41.1811, 41.9303, 48.8739, 50.3146, 51.6336, 56.2322 }, // n_kv 395000
+    };
+    static const double anchor[3] = { 1024.0, 128000.0, 395000.0 };
+
+    const double x = std::min(anchor[2], std::max(anchor[0], (double) n_kv));
+    const int    i = x < anchor[1] ? 0 : 1;
+    const double f = (x - anchor[i]) / (anchor[i + 1] - anchor[i]);
+
+    size_t best_k = 1;
+    double best = -1.0, prod = 1.0, expected = 1.0;
+    for (size_t k = 1; k <= n && k <= 7; ++k) {
+        prod *= std::pow((double) p[k - 1], dflash2_expected_gamma());
+        expected += prod;
+        const double score = expected / (t_ms[i][k - 1] + f * (t_ms[i + 1][k - 1] - t_ms[i][k - 1]));
+        if (score > best) {
+            best = score;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -1964,6 +2035,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            // [track8] see dflash2_expected_k for the exact semantics
+            const bool expected_stop = dflash2_expected_stop() && !sample &&
+                    params.p_min > 0.0f && n_block_tokens - 1 <= 7;
+            float  expected_p[7];
+            size_t n_expected_p = 0;
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1972,7 +2049,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || sample || expected_stop) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1980,7 +2057,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (expected_stop) {
+                        expected_p[n_expected_p++] = 1.0f / sum;
+                    } else if (1.0f / sum < params.p_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -2012,6 +2091,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+
+            if (expected_stop && !result.empty()) {
+                result.resize(dflash2_expected_k(expected_p, n_expected_p, dp.pos0));
             }
 
             if (result.size() < (size_t) params.n_min) {
