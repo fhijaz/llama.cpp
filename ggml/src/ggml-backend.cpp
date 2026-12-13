@@ -1291,6 +1291,11 @@ struct ggml_backend_sched {
     // the installed plan; a plan object holds them while it is not installed.
     struct ggml_backend_sched_plan * plan_cur;
     struct ggml_backend_sched_plan * plan_stock;
+    // the plan whose backend assignments the shared galloc offset plan currently
+    // holds (NULL = none). Scheduler state, never part of a plan snapshot: a
+    // plan's prev_* ids may only be compared against the galloc while that plan
+    // is the owner, see ggml_backend_sched_alloc_splits.
+    struct ggml_backend_sched_plan * galloc_plan_owner;
     size_t plan_hash_min;     // hash size the scheduler was created with
     size_t plan_nodes_size;   // stock capacity of the backend-id arrays
     size_t plan_context_size; // stock scheduler context arena size
@@ -1339,6 +1344,10 @@ struct ggml_backend_sched_plan {
 
     int graph_size;
     int prev_graph_size;
+
+    // right-sized by ggml_backend_sched_plan_trim: the arenas no longer have
+    // stock capacity, so the plan must never be reset or split into again
+    bool trimmed;
 
     // mapped sizes of the arenas that start at stock capacity and are trimmed to the used
     // prefix after the split (0 = plain malloc, the stock plan and non-POSIX builds). The
@@ -1440,13 +1449,11 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_new(ggml_backend_sched_t sched
                 plan->node_backend_ids && plan->leaf_backend_ids && plan->prev_node_backend_ids && plan->prev_leaf_backend_ids &&
                 plan->context_buffer && plan->splits && plan->graph_inputs);
 
-    // seed the assignments of the installed graph: the split swaps them into prev_*, so
-    // alloc_splits compares against the last scheduled graph exactly as the stock plan
-    // would, and a graph that fits the shared galloc plan does not re-plan it
-    memcpy(plan->node_backend_ids, sched->node_backend_ids, sched->graph.n_nodes * sizeof(int));
-    memcpy(plan->leaf_backend_ids, sched->leaf_backend_ids, sched->graph.n_leafs * sizeof(int));
-    plan->graph_size      = sched->graph_size;
-    plan->prev_graph_size = sched->prev_graph_size;
+    // no previous graph: the id arrays stay zeroed and graph_size/prev_graph_size
+    // stay 0. Seeding them from the installed plan would lend this plan prev_*
+    // trust it does not own - the installed plan is not necessarily the plan the
+    // shared galloc holds (a hit installs a plan without allocating), so the
+    // first alloc_splits of a fresh plan always reserves, via galloc_plan_owner.
 
     return plan;
 }
@@ -1481,7 +1488,9 @@ void ggml_backend_sched_plan_trim(ggml_backend_sched_t sched) {
         return;
     }
 
-    ggml_backend_sched_plan_trim_map(sched->context_buffer, ggml_used_mem(sched->ctx), &plan->map_context);
+    // a fresh plan has no scheduler context yet (and n_splits == 0: a split
+    // always produces at least one split, even for an empty graph)
+    ggml_backend_sched_plan_trim_map(sched->context_buffer, sched->ctx ? ggml_used_mem(sched->ctx) : 0, &plan->map_context);
     if (plan->map_context > 0) {
         sched->context_buffer_size = plan->map_context;
     }
@@ -1501,6 +1510,10 @@ void ggml_backend_sched_plan_trim(ggml_backend_sched_t sched) {
     }
     for (int i = sched->n_splits; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
+        // with n_splits == 0 the splits array is not shrunk below, so a dangling
+        // inputs pointer here would be freed again by ggml_backend_sched_plan_free
+        sched->splits[i].inputs          = NULL;
+        sched->splits[i].inputs_capacity = 0;
     }
     if (sched->n_splits > 0 && sched->splits_capacity > sched->n_splits) {
         sched->splits = (ggml_backend_sched_split *) realloc(sched->splits, sched->n_splits * sizeof(sched->splits[0]));
@@ -1511,6 +1524,7 @@ void ggml_backend_sched_plan_trim(ggml_backend_sched_t sched) {
         sched->graph.leafs = (ggml_tensor **) realloc(sched->graph.leafs, sched->graph.n_leafs * sizeof(sched->graph.leafs[0]));
         GGML_ASSERT(sched->graph.leafs != NULL);
     }
+    plan->trimmed = true;
 }
 
 void ggml_backend_sched_plan_free(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan) {
@@ -1520,6 +1534,9 @@ void ggml_backend_sched_plan_free(ggml_backend_sched_t sched, ggml_backend_sched
     GGML_ASSERT(sched);
     GGML_ASSERT(plan != sched->plan_cur && plan != sched->plan_stock);
 
+    if (sched->galloc_plan_owner == plan) {
+        sched->galloc_plan_owner = NULL;
+    }
     ggml_free(plan->ctx);
     ggml_hash_set_free(&plan->hash_set);
     for (int i = 0; i < plan->splits_capacity; i++) {
@@ -2432,8 +2449,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
-    bool backend_ids_changed = false;
-    for (int i = 0; i < sched->graph.n_nodes; i++) {
+    // the prev_* comparison below is only meaningful while the shared galloc
+    // still holds this plan's assignments. Another plan may have reserved or
+    // allocated since (a cache miss, stock work), and a hit installs a plan
+    // without allocating, so on an owner mismatch the stale prev_* ids are not
+    // compared at all: prev_graph_size = 0 and backend_ids_changed = true force
+    // the reserve below (graph size alone does not - it only feeds the realloc
+    // callback and the debug check - and relative to what the galloc holds, the
+    // assignments are unknown, so the forced reserve is not unexpected).
+    bool backend_ids_changed = sched->galloc_plan_owner != sched->plan_cur;
+    if (backend_ids_changed) {
+        sched->prev_graph_size = 0;
+    }
+    for (int i = 0; !backend_ids_changed && i < sched->graph.n_nodes; i++) {
         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
             sched->bufts[sched->node_backend_ids[i]] != sched->bufts[sched->prev_node_backend_ids[i]]) {
             backend_ids_changed = true;
@@ -2484,11 +2512,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
+        // the galloc now holds this plan's assignments, even if the alloc fails
+        sched->galloc_plan_owner = sched->plan_cur;
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
     }
+    sched->galloc_plan_owner = sched->plan_cur;
 
     return true;
 }
@@ -2801,6 +2832,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         return;
     }
     ggml_backend_sched_plan_install(sched, NULL);
+    sched->galloc_plan_owner = NULL;
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -2831,6 +2863,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    GGML_ASSERT(!sched->plan_cur->trimmed);
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2854,6 +2887,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+    sched->galloc_plan_owner = sched->plan_cur;
 }
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
@@ -2867,6 +2901,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
     }
+    sched->galloc_plan_owner = sched->plan_cur;
 
     ggml_backend_sched_reset(sched);
 
@@ -2875,6 +2910,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    GGML_ASSERT(!sched->plan_cur->trimmed);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
 

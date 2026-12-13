@@ -1386,6 +1386,299 @@ static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backe
     return ok;
 }
 
+// Split-plan snapshots share one galloc. Its offset plan holds the assignments
+// of whichever plan reserved or allocated last, and installing a captured plan
+// (a cache hit) does not allocate, so a plan's prev_* ids must never be trusted
+// against another plan's galloc assignments. These cases keep the graph-copy
+// node count identical and flip the split backends, which is exactly the shape
+// that used to skip the reserve and bind tensors into the wrong buffers.
+struct plan_reallocs {
+    int  n            = 0;
+    int  n_nodes      = -1;
+    bool ids_changed  = false;
+    bool size_changed = false;
+};
+
+static void plan_realloc_callback(ggml_backend_sched_t, struct ggml_cgraph * graph,
+        bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+    plan_reallocs * r = (plan_reallocs *) user_data;
+    r->n++;
+    r->n_nodes      = ggml_graph_n_nodes(graph);
+    r->ids_changed  = backend_ids_changed;
+    r->size_changed = graph_size_changed;
+}
+
+struct plan_graph {
+    ggml_context_ptr ctx;
+    ggml_cgraph *    gf = nullptr;
+    ggml_tensor *    x  = nullptr;
+    ggml_tensor *    a  = nullptr;
+    ggml_tensor *    z  = nullptr;
+    int64_t          n  = 0;
+};
+
+static plan_graph make_plan_graph(int64_t n) {
+    plan_graph g;
+    g.n   = n;
+    g.ctx = ggml_context_ptr(ggml_init({ ggml_graph_overhead_custom(64, false) + 64 * ggml_tensor_overhead(), nullptr, true }));
+    g.gf  = ggml_new_graph_custom(g.ctx.get(), 64, false);
+    g.x   = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, n);
+    ggml_set_input(g.x);
+    g.a = ggml_scale(g.ctx.get(), g.x, 2.0f);
+    g.z = ggml_scale(g.ctx.get(), g.a, 3.0f);
+    ggml_set_output(g.z);
+    ggml_build_forward_expand(g.gf, g.z);
+    return g;
+}
+
+static bool alloc_plan_graph(ggml_backend_sched_t sched, plan_graph & g, ggml_backend_t backend_a, ggml_backend_t backend_z) {
+    ggml_backend_sched_reset(sched);
+    // the leaf follows the first node, or it defaults to the CPU and the two
+    // split directions get different graph-copy node counts
+    ggml_backend_sched_set_tensor_backend(sched, g.x, backend_a);
+    ggml_backend_sched_set_tensor_backend(sched, g.a, backend_a);
+    ggml_backend_sched_set_tensor_backend(sched, g.z, backend_z);
+    return ggml_backend_sched_alloc_graph(sched, g.gf);
+}
+
+static bool run_plan_graph(ggml_backend_sched_t sched, plan_graph & g, float base) {
+    std::vector<float> in(g.n), out(g.n);
+    for (int64_t i = 0; i < g.n; i++) {
+        in[i] = base + (float) (i % 64);
+    }
+    ggml_backend_tensor_set(g.x, in.data(), 0, g.n * sizeof(float));
+    if (ggml_backend_sched_graph_compute(sched, g.gf) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    ggml_backend_tensor_get(g.z, out.data(), 0, g.n * sizeof(float));
+    for (int64_t i = 0; i < g.n; i++) {
+        if (out[i] != 6.0f * in[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// like llama_context, reserve a worst-case graph first: otherwise a larger
+// miss grows the shared buffers, moves the epoch, and captured bindings dangle
+static bool reserve_plan_worst(ggml_backend_sched_t sched, ggml_backend_t backend_a, ggml_backend_t backend_z) {
+    plan_graph g = make_plan_graph(16384);
+    ggml_backend_sched_reset(sched);
+    ggml_backend_sched_set_tensor_backend(sched, g.x, backend_a);
+    ggml_backend_sched_set_tensor_backend(sched, g.a, backend_a);
+    ggml_backend_sched_set_tensor_backend(sched, g.z, backend_z);
+    return ggml_backend_sched_reserve(sched, g.gf);
+}
+
+static bool plan_buffer_is(ggml_backend_sched_t sched, ggml_tensor * t, ggml_backend_t backend) {
+    return t->buffer != nullptr &&
+           ggml_backend_buffer_get_type(t->buffer) == ggml_backend_sched_get_buffer_type(sched, backend);
+}
+
+static test_result test_plan_cache_galloc_owner(ggml_backend_t gpu, ggml_backend_t cpu) {
+    {
+        plan_graph probe = make_plan_graph(64);
+        if (!backend_supports_op(gpu, probe.a) || !backend_supports_op(cpu, probe.a)) {
+            return skip("SCALE is not supported on both backends");
+        }
+    }
+
+    // stock -> plan A -> stock, identical node count, split backends flipped.
+    // The second stock graph matches the stock plan's own prev_* ids exactly,
+    // while the galloc holds plan A's assignments: it must reserve again.
+    {
+        auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
+        if (ggml_backend_sched_get_buffer_type(sched.get(), gpu) == ggml_backend_sched_get_buffer_type(sched.get(), cpu)) {
+            return skip("both backends share one buffer type");
+        }
+        plan_reallocs r;
+        ggml_backend_sched_set_realloc_callback(sched.get(), plan_realloc_callback, &r);
+
+        if (!reserve_plan_worst(sched.get(), cpu, gpu)) {
+            return fail("worst-case reserve failed");
+        }
+        plan_graph stock1 = make_plan_graph(1024);
+        if (!alloc_plan_graph(sched.get(), stock1, gpu, cpu) || !run_plan_graph(sched.get(), stock1, 1.0f)) {
+            return fail("stock graph failed");
+        }
+        const int n_nodes = r.n_nodes;
+
+        ggml_backend_sched_plan_t plan_a = ggml_backend_sched_plan_new(sched.get());
+        if (plan_a == nullptr) {
+            return fail("plan_new returned NULL at n_copies == 1");
+        }
+        ggml_backend_sched_plan_install(sched.get(), plan_a);
+        plan_graph a = make_plan_graph(1024);
+        const int before_a = r.n;
+        if (!alloc_plan_graph(sched.get(), a, cpu, gpu)) {
+            return fail("plan A alloc failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        if (r.n != before_a + 1 || r.n_nodes != n_nodes ||
+                !plan_buffer_is(sched.get(), a.a, cpu) || !plan_buffer_is(sched.get(), a.z, gpu) ||
+                !run_plan_graph(sched.get(), a, 2.0f)) {
+            return fail("plan A: reallocs %d -> %d, nodes %d/%d, wrong buffers or result", before_a, r.n, r.n_nodes, n_nodes);
+        }
+
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        plan_graph stock2 = make_plan_graph(1024);
+        const int before_stock2 = r.n;
+        if (!alloc_plan_graph(sched.get(), stock2, gpu, cpu)) {
+            return fail("second stock alloc failed");
+        }
+        if (r.n != before_stock2 + 1 || !r.ids_changed || r.n_nodes != n_nodes) {
+            return fail("stock after plan A skipped the reserve: reallocs %d -> %d, ids_changed %d, nodes %d/%d",
+                    before_stock2, r.n, (int) r.ids_changed, r.n_nodes, n_nodes);
+        }
+        if (!plan_buffer_is(sched.get(), stock2.a, gpu) || !plan_buffer_is(sched.get(), stock2.z, cpu) ||
+                !run_plan_graph(sched.get(), stock2, 3.0f)) {
+            return fail("stock after plan A bound tensors into plan A's buffers");
+        }
+        ggml_backend_sched_plan_free(sched.get(), plan_a);
+    }
+
+    // plan_7 -> plan_3 hit -> plan_5 miss. The hit installs plan_3 without
+    // allocating, so the galloc still holds plan_7's flipped assignments and
+    // its larger sizes; the fresh plan_5 must not inherit plan_3's prev_* trust.
+    {
+        auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
+        plan_reallocs r;
+        ggml_backend_sched_set_realloc_callback(sched.get(), plan_realloc_callback, &r);
+
+        if (!reserve_plan_worst(sched.get(), cpu, gpu)) {
+            return fail("worst-case reserve failed");
+        }
+        ggml_backend_sched_plan_t plan_3 = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), plan_3);
+        plan_graph g3 = make_plan_graph(3 * 256);
+        if (!alloc_plan_graph(sched.get(), g3, gpu, cpu)) {
+            return fail("plan_3 alloc failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        const int n_nodes = r.n_nodes;
+        if (!run_plan_graph(sched.get(), g3, 1.0f)) {
+            return fail("plan_3 result wrong");
+        }
+
+        ggml_backend_sched_plan_t plan_7 = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), plan_7);
+        plan_graph g7 = make_plan_graph(7 * 256);
+        if (!alloc_plan_graph(sched.get(), g7, cpu, gpu)) {
+            return fail("plan_7 alloc failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        if (r.n_nodes != n_nodes || !run_plan_graph(sched.get(), g7, 2.0f)) {
+            return fail("plan_7: nodes %d/%d or wrong result", r.n_nodes, n_nodes);
+        }
+
+        const int before_hit = r.n;
+        ggml_backend_sched_plan_install(sched.get(), plan_3); // hit: no reset, split or alloc
+        if (r.n != before_hit || !run_plan_graph(sched.get(), g3, 4.0f)) {
+            return fail("plan_3 hit reallocated or computed wrong");
+        }
+
+        ggml_backend_sched_plan_t plan_5 = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), plan_5);
+        plan_graph g5 = make_plan_graph(5 * 256);
+        if (!alloc_plan_graph(sched.get(), g5, gpu, cpu)) {
+            return fail("plan_5 alloc failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        if (r.n != before_hit + 1 || !r.ids_changed || r.n_nodes != n_nodes) {
+            return fail("plan_5 miss skipped the reserve: reallocs %d -> %d, ids_changed %d, nodes %d/%d",
+                    before_hit, r.n, (int) r.ids_changed, r.n_nodes, n_nodes);
+        }
+        if (!plan_buffer_is(sched.get(), g5.a, gpu) || !plan_buffer_is(sched.get(), g5.z, cpu) ||
+                !run_plan_graph(sched.get(), g5, 5.0f)) {
+            return fail("plan_5 bound tensors into plan_7's buffers");
+        }
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        ggml_backend_sched_plan_free(sched.get(), plan_3);
+        ggml_backend_sched_plan_free(sched.get(), plan_7);
+        ggml_backend_sched_plan_free(sched.get(), plan_5);
+    }
+
+    // trim + free with n_splits == 0: the splits array is not shrunk, so the
+    // split inputs freed by trim must not be freed again by plan_free. A fresh
+    // plan is the only n_splits == 0 state (a split always produces at least
+    // one split, even for an empty graph), so also cover a multi-split plan
+    // re-split into an empty graph, where unused split inputs really exist.
+    {
+        auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
+        ggml_backend_sched_plan_t fresh = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), fresh);
+        if (ggml_backend_sched_get_n_splits(sched.get()) != 0) {
+            return fail("expected a fresh plan with 0 splits, got %d", ggml_backend_sched_get_n_splits(sched.get()));
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        ggml_backend_sched_plan_free(sched.get(), fresh);
+
+        ggml_backend_sched_plan_t plan = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), plan);
+        plan_graph g = make_plan_graph(1024); // two splits, so split inputs exist
+        if (!alloc_plan_graph(sched.get(), g, gpu, cpu) || ggml_backend_sched_get_n_splits(sched.get()) < 2) {
+            return fail("expected a multi-split graph, got %d splits", ggml_backend_sched_get_n_splits(sched.get()));
+        }
+        ggml_backend_sched_reset(sched.get());
+        ggml_context_ptr ctx(ggml_init({ ggml_graph_overhead_custom(64, false) + 64 * ggml_tensor_overhead(), nullptr, true }));
+        ggml_cgraph * empty = ggml_new_graph_custom(ctx.get(), 64, false);
+        if (!ggml_backend_sched_alloc_graph(sched.get(), empty)) {
+            return fail("empty graph alloc failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        ggml_backend_sched_plan_free(sched.get(), plan);
+    }
+
+    // forced buffer_epoch change: the captured plan is invalidated by the
+    // caller and a fresh plan rebuilds into the grown buffers.
+    {
+        auto sched = create_test_scheduler({ gpu, cpu }, 64, false);
+        ggml_backend_sched_plan_t plan = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), plan);
+        plan_graph g = make_plan_graph(1024);
+        if (!alloc_plan_graph(sched.get(), g, gpu, cpu)) {
+            return fail("epoch case alloc failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        const uint64_t epoch = ggml_backend_sched_buffer_epoch(sched.get());
+        if (!run_plan_graph(sched.get(), g, 1.0f)) {
+            return fail("epoch case result wrong");
+        }
+
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        plan_graph huge = make_plan_graph(1 << 20);
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), huge.x, gpu);
+        ggml_backend_sched_set_tensor_backend(sched.get(), huge.a, gpu);
+        ggml_backend_sched_set_tensor_backend(sched.get(), huge.z, cpu);
+        if (!ggml_backend_sched_reserve(sched.get(), huge.gf)) {
+            return fail("forced-grow reserve failed");
+        }
+        if (ggml_backend_sched_buffer_epoch(sched.get()) == epoch) {
+            return fail("growing the compute buffers did not move the buffer epoch");
+        }
+        ggml_backend_sched_plan_free(sched.get(), plan); // captured bindings may dangle
+
+        ggml_backend_sched_plan_t rebuilt = ggml_backend_sched_plan_new(sched.get());
+        ggml_backend_sched_plan_install(sched.get(), rebuilt);
+        plan_graph g2 = make_plan_graph(1024);
+        if (!alloc_plan_graph(sched.get(), g2, gpu, cpu)) {
+            return fail("rebuild after epoch change failed");
+        }
+        ggml_backend_sched_plan_trim(sched.get());
+        if (!plan_buffer_is(sched.get(), g2.a, gpu) || !plan_buffer_is(sched.get(), g2.z, cpu) ||
+                !run_plan_graph(sched.get(), g2, 7.0f)) {
+            return fail("rebuilt plan computed wrong");
+        }
+        ggml_backend_sched_plan_install(sched.get(), nullptr);
+        ggml_backend_sched_plan_free(sched.get(), rebuilt);
+    }
+
+    return TEST_OK;
+}
+
 static const char * dev_type_name(enum ggml_backend_dev_type type) {
     switch (type) {
         case GGML_BACKEND_DEVICE_TYPE_CPU:   return "CPU";
@@ -1489,6 +1782,11 @@ int main(int argc, char ** argv) {
 
             case_begin("test_inplace_placement %-8s", name_backend);
             case_end(test_inplace_placement(backend, cpu, use_device_host_buft));
+
+            if (!use_device_host_buft) {
+                case_begin("test_plan_cache_galloc_owner %-8s", name_backend);
+                case_end(test_plan_cache_galloc_owner(backend, cpu));
+            }
 
             for (int32_t sleep_us : {50, 60, 70, 80,  400, 500, 600, 700, 1000, 10000}) {
                 for (int tensor_len : { 2, 2048, 4096, 8192, 1600}) {

@@ -2040,7 +2040,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = nullptr;
 
         if (cacheable) {
-            // a fresh plan per capture, seeded from the installed graph; the old entry
+            // a fresh plan per capture, with no previous graph; the old entry
             // (another KV bucket, say) is freed once the new one is installed
             auto & entry = gf_res_cache[cache_idx];
             ggml_backend_sched_plan_t plan = ggml_backend_sched_plan_new(sched.get());
@@ -2069,12 +2069,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+            if (cacheable) {
+                // the fresh, still invalid plan must not stay installed
+                ggml_backend_sched_plan_install(sched.get(), nullptr);
+                gf_res_cache_active = -1;
+            }
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+            if (cacheable) {
+                ggml_backend_sched_plan_install(sched.get(), nullptr);
+                gf_res_cache_active = -1;
+            }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
